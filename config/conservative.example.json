@@ -1,0 +1,18 @@
+{
+  "warmup_frames": 24,
+  "baseline_alpha": 0.006,
+  "min_diff_threshold": 16.0,
+  "min_changed_area_px": 220,
+  "min_pre_shift_px": 1.5,
+  "min_confirm_shift_px": 3.5,
+  "min_flow_coherence": 0.42,
+  "min_pair_balance": 0.18,
+  "pre_alert_score": 0.46,
+  "confirmed_score": 0.68,
+  "pre_window": 4,
+  "pre_hits": 2,
+  "confirm_window": 7,
+  "confirm_hits": 3,
+  "clear_frames": 12
+}
+
