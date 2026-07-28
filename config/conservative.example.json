@@ -1,5 +1,6 @@
 {
   "max_width": 720,
+  "max_working_diagonal_px": 640.0,
   "reference_diagonal_px": 800.0,
   "warmup_frames": 24,
   "warmup_recent_frames": 3,
@@ -8,6 +9,15 @@
   "trusted_baseline_alpha": 0.65,
   "growth_baseline_alpha": 0.12,
   "min_registration_quality": 0.34,
+  "max_registration_patch_error": 26.0,
+  "min_registration_patch_consensus": 0.6,
+  "min_frame_quality": 0.3,
+  "min_frame_laplacian_variance": 20.0,
+  "min_frame_contrast_std": 5.0,
+  "max_frame_dark_ratio": 0.94,
+  "max_frame_bright_ratio": 0.94,
+  "max_illumination_delta": 48.0,
+  "max_chroma_delta": 58.0,
   "health_recovery_frames": 2,
   "confirm_healthy_streak": 2,
   "min_diff_threshold": 16.0,
@@ -40,7 +50,7 @@
   "filament_laplacian_low": 30.0,
   "filament_laplacian_high": 60.0,
   "max_filamentarity": 0.52,
-  "pre_alert_score": 0.48,
+  "pre_alert_score": 0.55,
   "confirmed_score": 0.7,
   "pre_window": 4,
   "pre_hits": 2,
@@ -59,5 +69,10 @@
   "gate_hold_seconds": 1.25,
   "pause_min_score": 0.78,
   "pause_min_displacement_px": 6.0,
-  "pause_confirm_frames": 2
+  "pause_confirm_frames": 2,
+  "pause_min_rigid_inlier_ratio": 0.42,
+  "pause_min_rigid_points": 8,
+  "pause_max_rigid_scale_error": 0.1,
+  "latch_confirmed_until_reset": true,
+  "stream_gap_warning_seconds": 0.75
 }

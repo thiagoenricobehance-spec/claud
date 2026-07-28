@@ -246,3 +246,44 @@ def test_abrupt_contact_loss_confirms_but_does_not_auto_pause() -> None:
     assert detector.events[0].trigger_type == "contact_loss"
     assert detector.events[0].status == "confirmed_shift"
     assert not any(safety_states)
+
+
+def test_confirmed_shift_stays_latched_and_is_not_counted_twice() -> None:
+    config = _config()
+    config.alert_arming_seconds = 0.2
+    config.contact_loss_min_motion_px = 3.0
+    config.contact_loss_min_flow_coherence = 0.30
+    config.contact_loss_min_pair_balance = 0.05
+    config.contact_loss_min_seed_change_ratio = 0.02
+    config.contact_loss_min_score = 0.38
+    config.contact_loss_confirm_hits = 2
+    detector = PieceShiftDetector(
+        config,
+        MaskSpec(
+            bed_polygon=[(8, 8), (311, 8), (311, 231), (8, 231)],
+            part_seed_polygons=[[(120, 87), (197, 87), (197, 153), (120, 153)]],
+        ),
+    )
+    confirmed_transitions = 0
+    for index in range(70):
+        if index < 22:
+            shift = 0
+        elif index < 46:
+            shift = 36
+        else:
+            shift = 58
+        result = detector.process(
+            _frame(shift_x=shift),
+            index,
+            index / 10,
+            external_suspicion=index in (22, 46),
+            external_trigger=index in (22, 46),
+        )
+        if result is not None and result.transition == "confirmed_shift":
+            confirmed_transitions += 1
+    detector.finish(69, 6.9)
+
+    assert confirmed_transitions == 1
+    assert len(detector.events) == 1
+    assert detector.events[0].confirmed_latched
+    assert detector.events[0].status == "confirmed_shift"

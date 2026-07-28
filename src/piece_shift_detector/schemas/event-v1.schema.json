@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/piece-shift-detector/event-v1.schema.json",
+  "title": "Piece shift event",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "event_id",
+    "track_id",
+    "trigger_type",
+    "pre_alert_frame",
+    "pre_alert_time",
+    "status",
+    "max_area_px",
+    "max_displacement_px",
+    "max_score",
+    "auto_pause_eligible"
+  ],
+  "properties": {
+    "event_id": {"type": "integer", "minimum": 1},
+    "track_id": {"type": "integer", "minimum": 1},
+    "trigger_type": {
+      "enum": ["coherent_translation", "mass_instability", "contact_loss"]
+    },
+    "pre_alert_frame": {"type": "integer", "minimum": 0},
+    "pre_alert_time": {"type": "number", "minimum": 0},
+    "confirmed_frame": {"type": ["integer", "null"], "minimum": 0},
+    "confirmed_time": {"type": ["number", "null"], "minimum": 0},
+    "end_frame": {"type": ["integer", "null"], "minimum": 0},
+    "end_time": {"type": ["number", "null"], "minimum": 0},
+    "duration_seconds": {"type": "number", "minimum": 0},
+    "evidence_duration_seconds": {"type": "number", "minimum": 0},
+    "confirmed_latched": {"type": "boolean"},
+    "max_area_px": {"type": "integer", "minimum": 0},
+    "max_displacement_px": {"type": "number", "minimum": 0},
+    "max_displacement_mm": {"type": ["number", "null"], "minimum": 0},
+    "max_score": {"type": "number", "minimum": 0, "maximum": 1},
+    "auto_pause_eligible": {"type": "boolean"},
+    "status": {"enum": ["pre_alert", "confirmed_shift"]},
+    "reason": {"type": "string"}
+  }
+}

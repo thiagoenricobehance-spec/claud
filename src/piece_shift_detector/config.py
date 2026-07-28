@@ -17,6 +17,7 @@ class DetectorConfig:
 
     # Input / scale / baseline
     max_width: int = 720
+    max_working_diagonal_px: float = 640.0
     reference_diagonal_px: float = 800.0
     warmup_frames: int = 24
     warmup_recent_frames: int = 3
@@ -27,6 +28,7 @@ class DetectorConfig:
     roi_margin_ratio: float = 0.05
     registration_band_ratio: float = 0.14
     max_analysis_gap_seconds: float = 1.5
+    stream_gap_warning_seconds: float = 0.75
 
     # ROI validity
     min_roi_area_ratio: float = 0.06
@@ -41,11 +43,25 @@ class DetectorConfig:
     min_inlier_ratio: float = 0.42
     ransac_reproj_threshold: float = 3.0
     max_registration_error: float = 18.0
+    max_registration_patch_error: float = 26.0
+    min_registration_patch_consensus: float = 0.60
     max_corner_displacement_ratio: float = 0.22
     max_homography_condition: float = 35.0
     min_projected_area_ratio: float = 0.58
     max_projected_area_ratio: float = 1.60
     min_phase_response: float = 0.015
+    registration_homography_complexity_penalty: float = 0.035
+    registration_phase_complexity_penalty: float = 0.012
+
+    # Image acquisition quality. A bad camera frame may be audited and used to
+    # recover registration, but it cannot contribute to a confirmed alert.
+    min_frame_quality: float = 0.30
+    min_frame_laplacian_variance: float = 20.0
+    min_frame_contrast_std: float = 5.0
+    max_frame_dark_ratio: float = 0.94
+    max_frame_bright_ratio: float = 0.94
+    max_illumination_delta: float = 48.0
+    max_chroma_delta: float = 58.0
 
     # Vision health. Confirmation is fail-closed when this is not healthy.
     min_registration_quality: float = 0.34
@@ -100,6 +116,7 @@ class DetectorConfig:
     contact_loss_confirm_hits: int = 2
     contact_loss_confirm_seconds: float = 0.03
     sparse_max_corners: int = 220
+    sparse_global_max_corners: int = 1200
     sparse_fb_error: float = 1.75
     dense_flow_scale: float = 0.50
 
@@ -111,7 +128,7 @@ class DetectorConfig:
     min_track_age_pre: int = 2
 
     # Timestamp-based temporal decision
-    pre_alert_score: float = 0.48
+    pre_alert_score: float = 0.55
     confirmed_score: float = 0.70
     pre_window: int = 4
     pre_hits: int = 2
@@ -123,6 +140,7 @@ class DetectorConfig:
     clear_seconds: float = 1.0
     cooldown_frames: int = 15
     cooldown_seconds: float = 0.6
+    latch_confirmed_until_reset: bool = True
 
     # Lightweight gate and adaptive heavy-analysis cadence
     gate_enabled: bool = True
@@ -149,6 +167,9 @@ class DetectorConfig:
     pause_min_score: float = 0.78
     pause_min_displacement_px: float = 6.0
     pause_confirm_frames: int = 2
+    pause_min_rigid_inlier_ratio: float = 0.42
+    pause_min_rigid_points: int = 8
+    pause_max_rigid_scale_error: float = 0.10
 
     # Offline normal-run calibration
     calibration_quantile: float = 0.995
@@ -184,7 +205,14 @@ class DetectorConfig:
             "warmup_recent_frames": self.warmup_recent_frames,
             "orb_features": self.orb_features,
             "min_feature_matches": self.min_feature_matches,
+            "sparse_global_max_corners": self.sparse_global_max_corners,
             "max_registration_error": self.max_registration_error,
+            "max_registration_patch_error": self.max_registration_patch_error,
+            "min_frame_laplacian_variance": self.min_frame_laplacian_variance,
+            "min_frame_contrast_std": self.min_frame_contrast_std,
+            "max_illumination_delta": self.max_illumination_delta,
+            "max_chroma_delta": self.max_chroma_delta,
+            "stream_gap_warning_seconds": self.stream_gap_warning_seconds,
             "contact_loss_min_motion_px": self.contact_loss_min_motion_px,
             "morphology_kernel": self.morphology_kernel,
             "min_changed_area_px": self.min_changed_area_px,
@@ -201,6 +229,8 @@ class DetectorConfig:
             "gate_max_width": self.gate_max_width,
             "input_fps_cap": self.input_fps_cap,
             "calibration_min_samples": self.calibration_min_samples,
+            "pause_min_rigid_points": self.pause_min_rigid_points,
+            "pause_max_rigid_scale_error": self.pause_max_rigid_scale_error,
         }
         invalid = [name for name, value in positive.items() if value <= 0]
         if invalid:
@@ -214,6 +244,12 @@ class DetectorConfig:
             "trusted_baseline_alpha": self.trusted_baseline_alpha,
             "min_inlier_ratio": self.min_inlier_ratio,
             "min_registration_quality": self.min_registration_quality,
+            "min_registration_patch_consensus": (
+                self.min_registration_patch_consensus
+            ),
+            "min_frame_quality": self.min_frame_quality,
+            "max_frame_dark_ratio": self.max_frame_dark_ratio,
+            "max_frame_bright_ratio": self.max_frame_bright_ratio,
             "min_changed_area_ratio": self.min_changed_area_ratio,
             "max_changed_area_ratio": self.max_changed_area_ratio,
             "min_flow_coherence": self.min_flow_coherence,
@@ -226,6 +262,7 @@ class DetectorConfig:
             "gate_adaptive_quantile": self.gate_adaptive_quantile,
             "calibration_quantile": self.calibration_quantile,
             "pause_min_score": self.pause_min_score,
+            "pause_min_rigid_inlier_ratio": self.pause_min_rigid_inlier_ratio,
             "dense_flow_scale": self.dense_flow_scale,
             "mass_instability_pre_score": self.mass_instability_pre_score,
             "max_filamentarity": self.max_filamentarity,
@@ -248,8 +285,20 @@ class DetectorConfig:
             raise ValueError("warmup_recent_frames cannot exceed warmup_frames")
         if self.alert_arming_seconds < 0:
             raise ValueError("alert_arming_seconds cannot be negative")
+        if self.max_width < 0:
+            raise ValueError("max_width cannot be negative")
+        if self.max_working_diagonal_px < 0:
+            raise ValueError("max_working_diagonal_px cannot be negative")
         if self.contact_loss_confirm_seconds < 0:
             raise ValueError("contact_loss_confirm_seconds cannot be negative")
+        if self.registration_homography_complexity_penalty < 0:
+            raise ValueError(
+                "registration_homography_complexity_penalty cannot be negative"
+            )
+        if self.registration_phase_complexity_penalty < 0:
+            raise ValueError(
+                "registration_phase_complexity_penalty cannot be negative"
+            )
         if self.pre_hits > self.pre_window:
             raise ValueError("pre_hits cannot exceed pre_window")
         if self.confirm_hits > self.confirm_window:

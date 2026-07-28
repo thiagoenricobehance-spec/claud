@@ -121,3 +121,23 @@ def test_tracker_does_not_mix_two_unrelated_masses() -> None:
     tracker.update([moved_second, stable_first], 2, preferred_track_id=first_id)
     assert stable_first.track_id == first_id
     assert moved_second.track_id == second_id
+
+
+def test_tracker_keeps_calibrated_part_identity_when_contour_fragments() -> None:
+    tracker = TemporalObjectTracker(_config())
+    initial = CandidateMetrics(
+        bbox=(80, 70, 100, 90),
+        score=0.90,
+        part_seed_index=0,
+    )
+    tracker.update([initial], 10)
+    track_id = initial.track_id
+
+    fragmented = CandidateMetrics(
+        bbox=(145, 95, 28, 24),
+        score=0.62,
+        part_seed_index=0,
+    )
+    tracker.update([fragmented], 11, preferred_track_id=track_id)
+
+    assert fragmented.track_id == track_id

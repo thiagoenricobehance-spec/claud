@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "auxiliary_alert": {
+    "min_independent_positive_cases": 50,
+    "min_independent_negative_hours": 200.0,
+    "min_sensitivity": 0.99,
+    "min_sensitivity_wilson95_lower": 0.95,
+    "max_false_alert_rate_upper95_per_hour": 0.02,
+    "max_pre_alert_latency_p95_seconds": 1.0,
+    "max_confirm_latency_p95_seconds": 2.0,
+    "min_vision_availability": 0.99,
+    "min_analysis_capacity_ratio": 1.10,
+    "required_stress_profiles": [
+      "camera_jitter",
+      "bed_perspective",
+      "light_flicker",
+      "red_cast",
+      "blur_compression",
+      "combined_conservative"
+    ],
+    "min_stress_pass_rate": 1.0
+  },
+  "automatic_pause": {
+    "min_independent_positive_cases": 200,
+    "min_independent_negative_hours": 2000.0,
+    "min_sensitivity": 0.995,
+    "min_sensitivity_wilson95_lower": 0.98,
+    "max_false_alert_rate_upper95_per_hour": 0.001,
+    "max_confirm_latency_p95_seconds": 1.0,
+    "min_vision_availability": 0.995,
+    "min_analysis_capacity_ratio": 1.25,
+    "required_stress_profiles": [
+      "camera_jitter",
+      "bed_perspective",
+      "light_flicker",
+      "red_cast",
+      "blur_compression",
+      "combined_conservative"
+    ],
+    "min_stress_pass_rate": 1.0
+  }
+}

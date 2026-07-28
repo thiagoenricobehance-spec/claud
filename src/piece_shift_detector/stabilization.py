@@ -21,6 +21,11 @@ class RegistrationResult:
     phase_response: float
     projected_area_ratio: float
     condition_number: float
+    patch_count: int
+    patch_valid_count: int
+    patch_consensus: float
+    patch_error_p90: float
+    patch_errors: tuple[float, ...]
     reason: str
 
 
@@ -41,6 +46,10 @@ class _EvaluatedCandidate:
     quality: float
     projected_area_ratio: float
     condition_number: float
+    patch_valid_count: int
+    patch_consensus: float
+    patch_error_p90: float
+    patch_errors: tuple[float, ...]
     reason: str
 
 
@@ -52,10 +61,16 @@ class BedStabilizer:
         reference: np.ndarray,
         registration_mask: np.ndarray,
         config: DetectorConfig,
+        registration_patches: list[np.ndarray] | None = None,
     ) -> None:
         self.reference = reference.copy()
         self.reference_gray = cv2.cvtColor(reference, cv2.COLOR_BGR2GRAY)
         self.mask = registration_mask
+        self.patches = [
+            patch.copy()
+            for patch in (registration_patches or [registration_mask])
+            if np.count_nonzero(patch) > 0
+        ] or [registration_mask.copy()]
         self.config = config
         self.orb = cv2.ORB_create(nfeatures=config.orb_features)
         self.ref_keypoints, self.ref_descriptors = self.orb.detectAndCompute(
@@ -146,7 +161,7 @@ class BedStabilizer:
             evaluated,
             key=lambda item: (
                 item.ok,
-                item.quality,
+                item.quality - self._complexity_penalty(item.candidate.method),
                 -item.error,
             ),
         )
@@ -170,8 +185,20 @@ class BedStabilizer:
             phase_response=candidate.phase_response,
             projected_area_ratio=selected.projected_area_ratio,
             condition_number=selected.condition_number,
+            patch_count=len(self.patches),
+            patch_valid_count=selected.patch_valid_count,
+            patch_consensus=selected.patch_consensus,
+            patch_error_p90=selected.patch_error_p90,
+            patch_errors=selected.patch_errors,
             reason=selected.reason,
         )
+
+    def _complexity_penalty(self, method: str) -> float:
+        if method == "orb_homography":
+            return self.config.registration_homography_complexity_penalty
+        if method == "phase":
+            return self.config.registration_phase_complexity_penalty
+        return 0.0
 
     def _evaluate(
         self,
@@ -185,7 +212,26 @@ class BedStabilizer:
             (gray.shape[1], gray.shape[0]),
             borderMode=cv2.BORDER_REFLECT,
         )
-        error = _masked_median_error(aligned, self.reference_gray, self.mask)
+        normalized = _photometric_match_gray(
+            aligned,
+            self.reference_gray,
+            self.mask,
+        )
+        error = _masked_median_error(
+            normalized,
+            self.reference_gray,
+            self.mask,
+        )
+        patch_errors = tuple(
+            _masked_median_error(normalized, self.reference_gray, patch)
+            for patch in self.patches
+        )
+        patch_valid_count = sum(
+            value <= self.config.max_registration_patch_error
+            for value in patch_errors
+        )
+        patch_consensus = float(patch_valid_count / max(1, len(patch_errors)))
+        patch_error_p90 = float(np.percentile(patch_errors, 90))
         geometry_ok, projected_area_ratio, condition_number = self._plausible(
             candidate.matrix, shape
         )
@@ -195,8 +241,14 @@ class BedStabilizer:
             if feature_method
             else candidate.phase_response >= self.config.min_phase_response
         )
+        patches_ok = (
+            patch_consensus >= self.config.min_registration_patch_consensus
+        )
         ok = bool(
-            geometry_ok and error <= self.config.max_registration_error and method_ok
+            geometry_ok
+            and error <= self.config.max_registration_error
+            and method_ok
+            and patches_ok
         )
         error_quality = float(
             np.clip(1.0 - error / max(self.config.max_registration_error, 1.0), 0, 1)
@@ -213,9 +265,10 @@ class BedStabilizer:
             evidence_quality = float(np.clip(candidate.phase_response / 0.35, 0, 1))
         quality = float(
             np.clip(
-                0.48 * error_quality
-                + 0.42 * evidence_quality
-                + 0.10 * float(geometry_ok),
+                0.42 * error_quality
+                + 0.36 * evidence_quality
+                + 0.10 * float(geometry_ok)
+                + 0.12 * patch_consensus,
                 0,
                 1,
             )
@@ -234,6 +287,12 @@ class BedStabilizer:
                 if feature_method
                 else "weak phase-correlation response"
             )
+        if not patches_ok:
+            reasons.append(
+                "bed patch consensus "
+                f"{patch_consensus:.2f}<"
+                f"{self.config.min_registration_patch_consensus:.2f}"
+            )
         return _EvaluatedCandidate(
             candidate=candidate,
             ok=ok,
@@ -241,6 +300,10 @@ class BedStabilizer:
             quality=quality,
             projected_area_ratio=projected_area_ratio,
             condition_number=condition_number,
+            patch_valid_count=patch_valid_count,
+            patch_consensus=patch_consensus,
+            patch_error_p90=patch_error_p90,
+            patch_errors=patch_errors,
             reason="; ".join(reasons) if reasons else "registration healthy",
         )
 
@@ -310,3 +373,34 @@ def _masked_median_error(
     if values.size == 0:
         return float("inf")
     return float(np.median(values))
+
+
+def _photometric_match_gray(
+    current: np.ndarray,
+    reference: np.ndarray,
+    mask: np.ndarray,
+) -> np.ndarray:
+    """Remove robust global gain/bias before judging geometric alignment."""
+
+    selected = mask > 0
+    if not np.any(selected):
+        return current
+    current_float = current.astype(np.float32)
+    current_values = current_float[selected]
+    reference_values = reference.astype(np.float32)[selected]
+    current_median = float(np.median(current_values))
+    reference_median = float(np.median(reference_values))
+    current_mad = float(np.median(np.abs(current_values - current_median)))
+    reference_mad = float(np.median(np.abs(reference_values - reference_median)))
+    gain = float(
+        np.clip(
+            (reference_mad + 3.0) / (current_mad + 3.0),
+            0.55,
+            1.80,
+        )
+    )
+    return np.clip(
+        (current_float - current_median) * gain + reference_median,
+        0,
+        255,
+    ).astype(np.uint8)

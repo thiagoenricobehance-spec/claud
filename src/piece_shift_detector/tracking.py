@@ -15,6 +15,7 @@ class TrackableCandidate(Protocol):
     track_continuity: float
     centroid_x: float
     centroid_y: float
+    part_seed_index: int | None
 
 
 CandidateT = TypeVar("CandidateT", bound=TrackableCandidate)
@@ -33,6 +34,7 @@ class _Track:
     consecutive_hits: int = 1
     missed: int = 0
     last_frame_index: int = 0
+    part_seed_index: int | None = None
 
     @property
     def continuity(self) -> float:
@@ -74,8 +76,18 @@ class TemporalObjectTracker:
         for track_id, track in self._tracks.items():
             for candidate_index, candidate in enumerate(valid):
                 assert candidate.bbox is not None
-                cost = self._association_cost(track, candidate.bbox, frame_index)
+                cost = self._association_cost(
+                    track,
+                    candidate.bbox,
+                    candidate.part_seed_index,
+                    frame_index,
+                )
                 if cost is not None:
+                    if (
+                        preferred_track_id is not None
+                        and track_id == preferred_track_id
+                    ):
+                        cost -= 0.30
                     assignments.append((cost, track_id, candidate_index))
 
         assigned_tracks: set[int] = set()
@@ -86,7 +98,12 @@ class TemporalObjectTracker:
             track = self._tracks[track_id]
             candidate = valid[candidate_index]
             assert candidate.bbox is not None
-            self._update_track(track, candidate.bbox, frame_index)
+            self._update_track(
+                track,
+                candidate.bbox,
+                candidate.part_seed_index,
+                frame_index,
+            )
             self._annotate(candidate, track)
             assigned_tracks.add(track_id)
             assigned_candidates.add(candidate_index)
@@ -104,6 +121,7 @@ class TemporalObjectTracker:
                 center_x=center_x,
                 center_y=center_y,
                 last_frame_index=frame_index,
+                part_seed_index=candidate.part_seed_index,
             )
             self._next_id += 1
             self._tracks[track.track_id] = track
@@ -147,6 +165,7 @@ class TemporalObjectTracker:
         self,
         track: _Track,
         bbox: tuple[int, int, int, int],
+        part_seed_index: int | None,
         frame_index: int,
     ) -> float | None:
         elapsed = max(1, frame_index - track.last_frame_index)
@@ -165,17 +184,37 @@ class TemporalObjectTracker:
         )
         normalized_distance = center_distance / scale
         overlap = _iou(track.bbox, bbox)
+        same_physical_seed = bool(
+            track.part_seed_index is not None
+            and part_seed_index is not None
+            and track.part_seed_index == part_seed_index
+        )
+        if (
+            track.part_seed_index is not None
+            and part_seed_index is not None
+            and track.part_seed_index != part_seed_index
+        ):
+            return None
         if (
             overlap < self.config.track_min_iou
             and normalized_distance > self.config.track_max_center_distance_ratio
+            and not (
+                same_physical_seed
+                and normalized_distance
+                <= self.config.track_max_center_distance_ratio * 2.5
+            )
         ):
             return None
-        return float(0.58 * normalized_distance + 0.42 * (1.0 - overlap))
+        cost = 0.58 * normalized_distance + 0.42 * (1.0 - overlap)
+        if same_physical_seed:
+            cost *= 0.30
+        return float(cost)
 
     @staticmethod
     def _update_track(
         track: _Track,
         bbox: tuple[int, int, int, int],
+        part_seed_index: int | None,
         frame_index: int,
     ) -> None:
         x, y, width, height = bbox
@@ -193,6 +232,8 @@ class TemporalObjectTracker:
         track.consecutive_hits += 1
         track.missed = 0
         track.last_frame_index = frame_index
+        if part_seed_index is not None:
+            track.part_seed_index = part_seed_index
 
     @staticmethod
     def _annotate(candidate: CandidateT, track: _Track) -> None:

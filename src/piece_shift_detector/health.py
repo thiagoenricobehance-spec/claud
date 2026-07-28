@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from .config import DetectorConfig
+from .quality import FrameQuality
 from .stabilization import RegistrationResult
 
 
@@ -21,6 +22,8 @@ class VisionHealth:
     healthy_streak: int
     failure_streak: int
     confirmation_allowed: bool
+    registration_quality: float
+    frame_quality: float
     reason: str
 
 
@@ -41,7 +44,7 @@ class VisionHealthMonitor:
     def warming(self) -> VisionHealth:
         self._status = VisionStatus.WARMING_UP
         self._healthy_streak = 0
-        return self.snapshot(0.0, "baseline is warming up")
+        return self.snapshot(0.0, 0.0, "baseline is warming up")
 
     def reset(self) -> VisionHealth:
         self._failure_streak = 0
@@ -49,12 +52,18 @@ class VisionHealthMonitor:
         return self.warming()
 
     def update(
-        self, registration: RegistrationResult, *, baseline_ready: bool
+        self,
+        registration: RegistrationResult,
+        frame_quality: FrameQuality,
+        *,
+        baseline_ready: bool,
     ) -> tuple[VisionHealth, str | None]:
         previous = self._status
         frame_healthy = bool(
             registration.ok
             and registration.quality >= self.config.min_registration_quality
+            and frame_quality.ok
+            and frame_quality.score >= self.config.min_frame_quality
         )
         if frame_healthy:
             self._healthy_streak += 1
@@ -81,7 +90,11 @@ class VisionHealthMonitor:
                 # One bad frame does not erase availability, but confirmation
                 # still remains blocked because the healthy streak is zero.
                 self._status = VisionStatus.DEGRADED
-            reason = registration.reason
+            reason = "; ".join(
+                value
+                for value in (registration.reason, frame_quality.reason)
+                if value and "healthy" not in value
+            ) or "visual evidence is not reliable"
 
         self._last_reason = reason
         transition = None
@@ -92,9 +105,25 @@ class VisionHealthMonitor:
                 transition = "vision_degraded"
             elif self._status == VisionStatus.LOST:
                 transition = "vision_lost"
-        return self.snapshot(registration.quality, reason), transition
+        combined_quality = min(registration.quality, frame_quality.score)
+        return (
+            self.snapshot(
+                combined_quality,
+                frame_quality.score,
+                reason,
+                registration_quality=registration.quality,
+            ),
+            transition,
+        )
 
-    def snapshot(self, quality: float, reason: str | None = None) -> VisionHealth:
+    def snapshot(
+        self,
+        quality: float,
+        frame_quality: float = 0.0,
+        reason: str | None = None,
+        *,
+        registration_quality: float | None = None,
+    ) -> VisionHealth:
         confirmation_allowed = bool(
             self._status == VisionStatus.HEALTHY
             and self._healthy_streak >= self.config.confirm_healthy_streak
@@ -105,5 +134,9 @@ class VisionHealthMonitor:
             healthy_streak=self._healthy_streak,
             failure_streak=self._failure_streak,
             confirmation_allowed=confirmation_allowed,
+            registration_quality=float(
+                quality if registration_quality is None else registration_quality
+            ),
+            frame_quality=float(frame_quality),
             reason=reason or self._last_reason,
         )

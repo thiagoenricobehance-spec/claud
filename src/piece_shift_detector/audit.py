@@ -39,6 +39,20 @@ FRAME_FIELDS = [
     "registration_matches",
     "registration_inlier_ratio",
     "registration_phase_response",
+    "registration_patch_count",
+    "registration_patch_valid_count",
+    "registration_patch_consensus",
+    "registration_patch_error_p90",
+    "frame_quality_ok",
+    "frame_quality_score",
+    "frame_laplacian_variance",
+    "frame_contrast_std",
+    "frame_brightness_median",
+    "frame_dark_ratio",
+    "frame_bright_ratio",
+    "frame_illumination_delta",
+    "frame_chroma_delta",
+    "frame_duplicate_mean_delta",
     "analysis_mode",
     "gate_suspect",
     "gate_strong",
@@ -65,6 +79,11 @@ FRAME_FIELDS = [
     "filamentarity",
     "seed_change_ratio",
     "contact_loss_score",
+    "rigid_rotation_deg",
+    "rigid_scale",
+    "rigid_inlier_ratio",
+    "rigid_reprojection_error",
+    "rigid_points",
     "part_seed_index",
     "track_id",
     "track_age_frames",
@@ -102,6 +121,9 @@ class AuditWriter:
         self.registration_failures = 0
         self.vision_degraded_frames = 0
         self.auto_pause_eligible_frames = 0
+        self.monitoring_frames = 0
+        self.monitoring_unavailable_frames = 0
+        self._monitoring_started = False
         self._roi_written = False
         self._context: deque[tuple[int, float, np.ndarray]] = deque(
             maxlen=self.config.audit_pre_event_frames
@@ -124,6 +146,12 @@ class AuditWriter:
             self.vision_degraded_frames += 1
         if result.safety.auto_pause_eligible:
             self.auto_pause_eligible_frames += 1
+        if result.alert_armed:
+            self._monitoring_started = True
+        if self._monitoring_started:
+            self.monitoring_frames += 1
+            if not result.vision_health.confirmation_allowed:
+                self.monitoring_unavailable_frames += 1
         metrics = result.metrics
         self._frame_writer.writerow(
             {
@@ -147,6 +175,38 @@ class AuditWriter:
                 ),
                 "registration_phase_response": (
                     f"{result.registration.phase_response:.4f}"
+                ),
+                "registration_patch_count": result.registration.patch_count,
+                "registration_patch_valid_count": (
+                    result.registration.patch_valid_count
+                ),
+                "registration_patch_consensus": (
+                    f"{result.registration.patch_consensus:.4f}"
+                ),
+                "registration_patch_error_p90": (
+                    f"{result.registration.patch_error_p90:.4f}"
+                ),
+                "frame_quality_ok": result.frame_quality.ok,
+                "frame_quality_score": f"{result.frame_quality.score:.4f}",
+                "frame_laplacian_variance": (
+                    f"{result.frame_quality.laplacian_variance:.4f}"
+                ),
+                "frame_contrast_std": (
+                    f"{result.frame_quality.contrast_std:.4f}"
+                ),
+                "frame_brightness_median": (
+                    f"{result.frame_quality.brightness_median:.4f}"
+                ),
+                "frame_dark_ratio": f"{result.frame_quality.dark_ratio:.6f}",
+                "frame_bright_ratio": f"{result.frame_quality.bright_ratio:.6f}",
+                "frame_illumination_delta": (
+                    f"{result.frame_quality.illumination_delta:.4f}"
+                ),
+                "frame_chroma_delta": (
+                    f"{result.frame_quality.chroma_delta:.4f}"
+                ),
+                "frame_duplicate_mean_delta": (
+                    f"{result.frame_quality.duplicate_mean_delta:.4f}"
                 ),
                 "analysis_mode": analysis_mode or "",
                 "gate_suspect": gate.suspect if gate else "",
@@ -178,6 +238,13 @@ class AuditWriter:
                 "filamentarity": f"{metrics.filamentarity:.4f}",
                 "seed_change_ratio": f"{metrics.seed_change_ratio:.6f}",
                 "contact_loss_score": f"{metrics.contact_loss_score:.4f}",
+                "rigid_rotation_deg": f"{metrics.rigid_rotation_deg:.4f}",
+                "rigid_scale": f"{metrics.rigid_scale:.6f}",
+                "rigid_inlier_ratio": f"{metrics.rigid_inlier_ratio:.4f}",
+                "rigid_reprojection_error": (
+                    f"{metrics.rigid_reprojection_error:.4f}"
+                ),
+                "rigid_points": metrics.rigid_points,
                 "part_seed_index": (
                     metrics.part_seed_index
                     if metrics.part_seed_index is not None
@@ -281,7 +348,7 @@ class AuditWriter:
                     image,
                 )
         payload = {
-            "schema_version": 3,
+            "schema_version": 4,
             "frame_index": result.frame_index,
             "time_seconds": result.time_seconds,
             "state": result.state.value,
@@ -290,6 +357,7 @@ class AuditWriter:
             "analysis_mode": analysis_mode,
             "alert_armed": result.alert_armed,
             "vision_health": asdict(result.vision_health),
+            "frame_quality": asdict(result.frame_quality),
             "safety": asdict(result.safety),
             "registration": {
                 "ok": result.registration.ok,
@@ -301,6 +369,11 @@ class AuditWriter:
                 "phase_response": result.registration.phase_response,
                 "projected_area_ratio": (result.registration.projected_area_ratio),
                 "condition_number": result.registration.condition_number,
+                "patch_count": result.registration.patch_count,
+                "patch_valid_count": result.registration.patch_valid_count,
+                "patch_consensus": result.registration.patch_consensus,
+                "patch_error_p90": result.registration.patch_error_p90,
+                "patch_errors": result.registration.patch_errors,
                 "reason": result.registration.reason,
                 "homography": result.registration.homography.tolist(),
             },
@@ -331,7 +404,7 @@ class AuditWriter:
         ).hexdigest()
         finished_at = datetime.now(timezone.utc)
         summary = {
-            "schema_version": 3,
+            "schema_version": 4,
             "detector": "piece-shift-detector",
             "detector_version": __version__,
             "started_at": self.started_at.isoformat(),
@@ -342,6 +415,15 @@ class AuditWriter:
             "registration_failures": self.registration_failures,
             "vision_degraded_frames": self.vision_degraded_frames,
             "auto_pause_eligible_frames": self.auto_pause_eligible_frames,
+            "monitoring_frames": self.monitoring_frames,
+            "monitoring_unavailable_frames": (
+                self.monitoring_unavailable_frames
+            ),
+            "monitoring_availability": (
+                1.0
+                - self.monitoring_unavailable_frames
+                / max(1, self.monitoring_frames)
+            ),
             "events": [event.to_dict() for event in events],
             "confirmed_shift_count": sum(
                 event.status == "confirmed_shift" for event in events

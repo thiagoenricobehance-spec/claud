@@ -49,6 +49,36 @@ def test_regression_case_evaluator_rejects_false_alert() -> None:
     assert any("expected=0" in reason for reason in reasons)
 
 
+def test_regression_windows_accept_earlier_detection_but_reject_pre_onset() -> None:
+    case = {
+        "expected_event_count": 1,
+        "expected_confirmed_count": 1,
+        "pre_alert_window": [9.8, 10.2],
+        "confirmed_window": [10.0, 10.5],
+    }
+    good = {
+        "events": [
+            {
+                "status": "confirmed_shift",
+                "pre_alert_time": 9.9,
+                "confirmed_time": 10.1,
+            }
+        ]
+    }
+    early = {
+        "events": [
+            {
+                "status": "confirmed_shift",
+                "pre_alert_time": 9.5,
+                "confirmed_time": 10.1,
+            }
+        ]
+    }
+
+    assert MODULE.evaluate_case(good, case)[0]
+    assert not MODULE.evaluate_case(early, case)[0]
+
+
 def test_case_specific_roi_overrides_manifest_default(tmp_path: Path) -> None:
     manifest_path = tmp_path / "manifest.json"
     default_roi = tmp_path / "default.json"

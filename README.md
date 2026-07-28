@@ -1,12 +1,14 @@
-# Piece Shift Detector v4
+# Piece Shift Detector v5
 
 Detector temporal auditável para identificar quando uma peça impressa se solta
 ou se desloca fisicamente sobre a mesa. A decisão é feita por visão clássica:
 registro geométrico, diferença temporal, fluxo óptico, massa/contorno e
 persistência. YOLO não participa da decisão.
 
-O módulo é orientado a integração de produção, mas não é um dispositivo de
-segurança certificado. Ele nunca envia comandos à impressora. Em vez disso,
+O v5 é um candidato de engenharia para integração industrial, mas só pode ser
+chamado de industrialmente qualificado depois de passar o gate estatístico no
+hardware e nas câmeras de destino. Ele não é um dispositivo de segurança
+certificado e nunca envia comandos diretamente à impressora. Em vez disso,
 expõe:
 
 - `pre_alert`: possível início de instabilidade, útil para aumentar a cadência,
@@ -15,22 +17,26 @@ expõe:
 - `auto_pause_eligible`: recomendação separada e mais conservadora, bloqueada
   quando a visão está degradada ou falta evidência adicional.
 
-## Resultado no vídeo real fornecido
+## Resultado nos vídeos reais fornecidos
 
-A regressão v4 usa cinco deslocamentos positivos e quatro janelas negativas.
-Cada janela começa antes do evento e adquire seu próprio baseline:
+A regressão v5 usa seis deslocamentos independentes e seis janelas negativas.
+Cada janela começa antes do evento e adquire seu próprio baseline. Os tempos
+abaixo são da build v5 com diagonal de trabalho de 640 px:
 
 | Caso | `pre_alert` | `confirmed_shift` | Latência |
 |---|---:|---:|---:|
-| Torre/colapso | 32,916667 s | 32,950000 s | 33 ms |
-| Peça azul | 101,966667 s | 102,016667 s | 50 ms |
+| Peça roxa (vídeo novo) | 2,266667 s | 2,333333 s | 67 ms |
+| Torre/colapso | 32,966667 s | 33,000000 s | 33 ms |
+| Peça azul | 101,966667 s | 102,000000 s | 33 ms |
 | Disco branco | 166,516667 s | 166,550000 s | 33 ms |
 | Peça sob luz vermelha | 178,300000 s | 178,333333 s | 33 ms |
 | Peça prata | 216,266667 s | 216,300000 s | 33 ms |
 
-Spaghetti sem deslocamento rígido, duas janelas normais e um corte de cena
-terminaram sem evento. A luz vermelha não exigiu um threshold global mais
-baixo. O vídeo de teste permanece fora do repositório.
+Dois spaghettis com footprint fixo, duas janelas normais, outro spaghetti sem
+translação rígida e um corte de cena terminaram sem evento. A matriz
+metamórfica aplica jitter, perspectiva, flicker, dominante vermelha, blur,
+ruído e JPEG: 21/21 combinações passaram. As variantes não são contadas como
+novos vídeos independentes. Os vídeos permanecem fora do repositório.
 
 ## Arquitetura
 
@@ -51,13 +57,16 @@ evento.
 
 O frame pesado avalia três candidatos de registro: ORB + homografia, ORB +
 afim parcial e phase correlation. O melhor candidato válido é escolhido por
-qualidade e erro, não por uma ordem fixa. Transformações são rejeitadas por
-erro, área projetada, condição numérica e deslocamento de cantos.
+qualidade, erro e complexidade geométrica: afim é preferida quando explica a
+mesa tão bem quanto uma homografia. Transformações são rejeitadas por erro,
+área projetada, condição numérica e deslocamento de cantos.
 
 Uma câmera pode definir vários `registration_polygons`, usando manchas
 texturizadas estáticas em lados diferentes da mesa. As sementes das peças são
-sempre removidas dessas regiões para o próprio deslocamento não mover a
-referência. A qualidade alimenta uma máquina de saúde independente:
+sempre removidas dessas regiões. Cada patch é auditado separadamente e precisa
+participar de um consenso mínimo; uma região boa não pode esconder duas ruins.
+Blur, contraste, clipping, salto de luminância e dominante de cor também
+alimentam uma máquina de saúde independente:
 
 - `warming_up`;
 - `healthy`;
@@ -92,8 +101,10 @@ candidato, o detector calcula:
 - movimento local da mesa;
 - residual `âncora da peça − mesa local`;
 - identidade, idade e continuidade da trilha.
+- pose rígida da massa: rotação, escala, inliers e erro de reprojeção.
 
-Votos de contornos diferentes não podem ser misturados. Uma rota de
+Votos de contornos diferentes não podem ser misturados. Uma semente física
+calibrada preserva a identidade mesmo se o contorno fragmentar ou fundir. Uma rota de
 confirmação por massa persistente só é válida se a mesma trilha já apresentou
 movimento coerente suficiente.
 
@@ -110,7 +121,7 @@ filtros, com menos informação geométrica.
 ### 6. Rota de perda abrupta de contato
 
 Um salto grande pode fazer Lucas–Kanade perder a peça: ela sai da semente antes
-que exista um vetor confiável. O v4 trata esse caso separadamente usando:
+que exista um vetor confiável. O v5 trata esse caso separadamente usando:
 
 - movimento denso forte entre frames;
 - mudança do footprint original da semente;
@@ -118,9 +129,11 @@ que exista um vetor confiável. O v4 trata esse caso separadamente usando:
 - mesma trilha e footprint persistentemente alterado após o salto;
 - duração mínima e número mínimo de votos.
 
-O evento recebe `trigger_type: "contact_loss"`. Essa rota pode confirmar o
-alerta, mas não satisfaz sozinha `auto_pause_eligible`: uma pausa automática
-continua exigindo score e deslocamento de âncora fortes.
+O evento recebe `trigger_type: "contact_loss"`. Depois de confirmado, o alerta
+fica enclavado até reset/troca de cena/fim do job, evitando duplicar a mesma
+falha. Essa rota pode confirmar o alerta, mas não satisfaz sozinha
+`auto_pause_eligible`: uma pausa automática continua exigindo score,
+deslocamento, pose rígida e visão saudável.
 
 ### 7. Aquisição e rearme
 
@@ -183,7 +196,7 @@ Reprodução do vídeo fornecido:
 
 ```bash
 piece-shift-detector videoteste.mp4 \
-  --output runs/videoteste-v4 \
+  --output runs/videoteste-v5 \
   --start 96 --end 102.35 \
   --roi-file config/videoteste.roi.json \
   --json-lines
@@ -196,24 +209,43 @@ Em stream contínuo:
 
 ```python
 from piece_shift_detector import (
-    AdaptiveShiftPipeline,
     DetectorConfig,
-    PieceShiftDetector,
+    RealtimeShiftService,
+    SafetyFusion,
 )
 from piece_shift_detector.masks import MaskSpec
 
 config = DetectorConfig()
 masks = MaskSpec.from_json("config/printer-01.roi.json")
-detector = PieceShiftDetector(config, masks)
-pipeline = AdaptiveShiftPipeline(detector, config=config, mask_spec=masks)
+fusion = SafetyFusion()
 
-output = pipeline.process(frame, frame_index, timestamp_seconds)
-if output.detection and output.detection.transition:
-    publish(output.detection)
+def publish_result(output):
+    decision = fusion.combine(
+        output.result,
+        latest_yolo_faults(),
+        now_seconds=output.packet.time_seconds,
+    )
+    publish(decision)
+
+service = RealtimeShiftService(config, masks, on_result=publish_result)
+service.start()
+try:
+    for frame_index, timestamp_seconds, frame in camera:
+        service.submit(frame, frame_index, timestamp_seconds)
+        watchdog(service.stream_health())
+finally:
+    service.stop()
 ```
 
-Uma instância pertence a um stream/câmera. Não compartilhe a mesma máquina de
-estado entre impressoras.
+O runtime usa um worker pesado e um buffer de último quadro. Se a câmera
+entregar mais frames do que a CPU consegue analisar, frames velhos são
+substituídos e contados em `stale_frame_drops`; não se acumula atraso. Exporte
+`end_to_end_p95_seconds`, `input_gap_warnings`, disponibilidade visual e
+throughput.
+
+Uma instância pertence a um stream/câmera/job. Não compartilhe a mesma máquina
+de estado entre impressoras. Reinício exige novo warm-up; restaurar baseline
+antigo após reinício é intencionalmente proibido.
 
 ## ROI, semente e conversão para milímetros
 
@@ -296,7 +328,7 @@ escalados automaticamente:
 | `contact_loss_confirm_hits` | 2 | footprints persistentes após o primeiro sinal |
 | `contact_loss_confirm_seconds` | 0,03 | duração mínima antes da confirmação |
 | `strong_confirm_residual_px` | 12,0 | confirmação imediata muito forte |
-| `pre_alert_score` | 0,48 | score de possível instabilidade |
+| `pre_alert_score` | 0,55 | score de possível instabilidade normal |
 | `confirmed_score` | 0,70 | score de deslocamento confirmado |
 | `confirm_hits` | 3 | votos fortes na janela de 0,75 s |
 | `pause_min_score` | 0,78 | piso da recomendação de pausa |
@@ -332,11 +364,30 @@ Cada transição salva:
 - contexto anterior em imagens;
 - métricas completas em JSON.
 
-`frame_metrics.csv` inclui saúde, rearme, qualidade de registro, gate, modo
-warmup/normal/burst, trilha, footprint, score de perda de contato, deslocamento
-px/mm, massa e bloqueios de pausa. `summary.json` usa schema 3, registra perfil
-de máscara, hash da configuração, desempenho, resets, eventos e disponibilidade
-visual. JSONs são substituídos atomicamente.
+`frame_metrics.csv` inclui saúde, qualidade do frame, consenso/erro por patch,
+rearme, registro, gate, modo warmup/normal/burst, trilha, pose rígida,
+footprint, score de perda de contato, deslocamento px/mm, massa e bloqueios de
+pausa. `summary.json` usa schema 4 e registra perfil de máscara, SHA-256 do
+input e da configuração, integridade do intervalo, desempenho, resets,
+eventos e disponibilidade pós-armamento. JSONs são substituídos atomicamente.
+
+## Fusão segura com YOLO26
+
+`SafetyFusion` recebe as falhas do YOLO e a decisão temporal como canais
+independentes:
+
+| Evidência | Saída |
+|---|---|
+| Somente YOLO | alerta de falha de impressão; nunca `confirmed_shift` |
+| Somente `pre_alert` temporal | inspeção/buffer; nunca pausa |
+| YOLO + `pre_alert` | severidade maior, ainda sem confirmação física |
+| `confirmed_shift` temporal | alerta crítico de deslocamento |
+| `auto_pause_eligible` temporal | pode solicitar pausa idempotente |
+| visão `degraded/lost` | supervisão indisponível explícita |
+
+YOLO não precisa reconhecer bico, mesa ou peça normal para essa fusão. Ele
+continua especializado nas classes de falha; o detector temporal responde
+somente à perda/deslocamento do footprint relativo à mesa.
 
 ## Política de integração
 
@@ -350,6 +401,38 @@ visual. JSONs são substituídos atomicamente.
 Uma pausa automática deve ser idempotente, possuir timeout e registrar qual
 evento/trilha a motivou. O firmware continua responsável por proteções térmicas
 e elétricas.
+
+## Qualificação industrial
+
+Acurácia observada não é qualificação. Gere regressões rotuladas e execute:
+
+```bash
+python scripts/validate_video_regression.py \
+  videoplayback.mp4 \
+  --manifest config/videoplayback.regression.json \
+  --stress-profiles \
+none,camera_jitter,bed_perspective,light_flicker,red_cast,blur_compression,combined_conservative \
+  --output runs/stress
+
+python scripts/build_qualification_report.py \
+  runs/stress/regression_report.json \
+  runs/field/regression_report.json \
+  --policy config/industrial-qualification.example.json \
+  --output runs/qualification-report.json
+```
+
+O relatório separa evidência independente de variantes metamórficas e calcula:
+
+- sensibilidade e intervalo Wilson 95%;
+- falsos alertas/hora e limite superior Poisson 95%;
+- latência p95 de pré-alerta/confirmação;
+- disponibilidade visual pós-armamento;
+- capacidade do kernel ÷ cadência configurada;
+- cobertura e aprovação dos perfis de estresse.
+
+Há gates distintos para alerta auxiliar e pausa automática. Consulte
+`docs/industrial-runbook.md`; não habilite pausa enquanto o gate
+`automatic_pause` estiver `NOT QUALIFIED`.
 
 ## Testes e CI
 
@@ -369,6 +452,14 @@ Os testes cobrem:
 - salto abrupto para fora da semente;
 - confirmação sem autorização automática de pausa;
 - múltiplas regiões de registro;
+- consenso independente entre patches da mesa;
+- blur, exposição, contraste e salto de cor/luminância;
+- pose rígida e bloqueios conservadores de pausa;
+- latch de alarme e identidade por semente após fragmentação;
+- runtime sem backlog e watchdog do stream;
+- fusão YOLO que não pode confirmar deslocamento;
+- perfis metamórficos determinísticos;
+- gates estatísticos de qualificação;
 - rearme após baseline;
 - trilhas de massas distintas;
 - ROI sem textura em fail-closed;
@@ -378,11 +469,14 @@ Os testes cobrem:
 
 O GitHub Actions executa lint e testes em Python 3.10, 3.11 e 3.12.
 
-Com o vídeo local, a matriz real reproduz cinco deslocamentos e quatro janelas
-negativas, incluindo luz vermelha, spaghetti e corte de cena:
+Com os vídeos locais, as matrizes reproduzem seis deslocamentos e seis janelas
+negativas, incluindo luz vermelha, dois novos spaghettis e corte de cena:
 
 ```bash
 python scripts/validate_video_regression.py videoteste.mp4
+python scripts/validate_video_regression.py \
+  videoplayback.mp4 \
+  --manifest config/videoplayback.regression.json
 ```
 
 Cada caso pode selecionar seu próprio perfil de ROI em

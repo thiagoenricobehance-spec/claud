@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 import time
@@ -16,6 +17,9 @@ from .config import DetectorConfig
 from .detector import PieceShiftDetector
 from .masks import MaskSpec, parse_polygon, parse_rects
 from .pipeline import AdaptiveShiftPipeline
+from .stress import PROFILES, apply_stress, get_stress_profile
+
+_FILE_HASH_CACHE: dict[tuple[str, int, int], str] = {}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -96,6 +100,15 @@ def build_parser() -> argparse.ArgumentParser:
             "when --calibrate-normal is used)"
         ),
     )
+    parser.add_argument(
+        "--stress-profile",
+        choices=sorted(PROFILES),
+        default="none",
+        help=(
+            "Deterministic acquisition perturbation for qualification only; "
+            "never enable this in production."
+        ),
+    )
     return parser
 
 
@@ -111,6 +124,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.config:
         config_values = json.loads(Path(args.config).read_text(encoding="utf-8"))
     config = DetectorConfig.from_dict(config_values)
+    stress_profile = get_stress_profile(args.stress_profile)
 
     mask_spec = MaskSpec.from_json(args.roi_file) if args.roi_file else MaskSpec()
     if args.roi:
@@ -138,6 +152,9 @@ def main(argv: list[str] | None = None) -> int:
     if source_fps <= 0:
         source_fps = max(burst_fps, analysis_fps)
     frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    source_width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+    source_height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    input_sha256 = _file_sha256(video_path)
     input_stride = max(1, round(source_fps / max(config.input_fps_cap, 0.1)))
     effective_input_fps = source_fps / input_stride
     capture.set(cv2.CAP_PROP_POS_MSEC, max(0.0, args.start) * 1000.0)
@@ -174,6 +191,7 @@ def main(argv: list[str] | None = None) -> int:
             time_seconds = frame_index / source_fps
             if args.end is not None and time_seconds > args.end:
                 break
+            frame = apply_stress(frame, frame_index, stress_profile)
             input_counter += 1
             if (input_counter - 1) % input_stride:
                 continue
@@ -225,6 +243,16 @@ def main(argv: list[str] | None = None) -> int:
         calibration_report = calibrator.finalize() if calibrator is not None else None
         extra: dict[str, Any] = {
             "source_frame_count": frame_count,
+            "source_width": source_width,
+            "source_height": source_height,
+            "input_sha256": input_sha256,
+            "requested_start_seconds": args.start,
+            "requested_end_seconds": args.end,
+            "requested_interval_complete": (
+                args.end is None
+                or last_time
+                >= args.end - max(2.0 / max(source_fps, 1.0), 0.05)
+            ),
             "input_stride": input_stride,
             "effective_input_fps": effective_input_fps,
             "analysis_fps": analysis_fps,
@@ -241,6 +269,7 @@ def main(argv: list[str] | None = None) -> int:
                 else None
             ),
             "mask_profile_id": mask_spec.profile_id,
+            "stress_profile": stress_profile.name,
             "calibration": (
                 calibration_report.to_dict() if calibration_report is not None else None
             ),
@@ -278,6 +307,16 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 3
+    interval_incomplete = bool(
+        args.end is not None
+        and last_time < args.end - max(2.0 / max(source_fps, 1.0), 0.05)
+    )
+    if interval_incomplete:
+        print(
+            "Input ended before the requested interval; audit is incomplete.",
+            file=sys.stderr,
+        )
+        return 4
     return 2 if confirmed and args.exit_2_on_confirmed else 0
 
 
@@ -344,6 +383,21 @@ def _atomic_json(path: Path, payload: Any) -> None:
         encoding="utf-8",
     )
     temporary.replace(path)
+
+
+def _file_sha256(path: Path) -> str:
+    stat = path.stat()
+    key = (str(path.resolve()), stat.st_size, stat.st_mtime_ns)
+    cached = _FILE_HASH_CACHE.get(key)
+    if cached is not None:
+        return cached
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        for chunk in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(chunk)
+    value = digest.hexdigest()
+    _FILE_HASH_CACHE[key] = value
+    return value
 
 
 if __name__ == "__main__":

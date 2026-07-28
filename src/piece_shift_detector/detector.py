@@ -11,6 +11,7 @@ import numpy as np
 from .config import DetectorConfig
 from .health import VisionHealth, VisionHealthMonitor, VisionStatus
 from .masks import MaskDiagnostics, MaskSpec
+from .quality import FrameQuality, measure_frame_quality
 from .stabilization import BedStabilizer, RegistrationResult
 from .tracking import TemporalObjectTracker
 
@@ -47,6 +48,11 @@ class CandidateMetrics:
     filamentarity: float = 0.0
     seed_change_ratio: float = 0.0
     contact_loss_score: float = 0.0
+    rigid_rotation_deg: float = 0.0
+    rigid_scale: float = 1.0
+    rigid_inlier_ratio: float = 0.0
+    rigid_reprojection_error: float = 0.0
+    rigid_points: int = 0
     track_id: int = 0
     track_age_frames: int = 0
     track_continuity: float = 0.0
@@ -55,6 +61,26 @@ class CandidateMetrics:
     part_seed_index: int | None = None
     score: float = 0.0
     reason: str = ""
+
+
+@dataclass(slots=True, frozen=True)
+class SparseRigidPose:
+    dx: float = 0.0
+    dy: float = 0.0
+    displacement: float = 0.0
+    coherence: float = 0.0
+    rotation_deg: float = 0.0
+    scale: float = 1.0
+    inlier_ratio: float = 0.0
+    reprojection_error: float = 0.0
+    points: int = 0
+
+
+@dataclass(slots=True, frozen=True)
+class SparseFlowField:
+    source: np.ndarray
+    target: np.ndarray
+    shape: tuple[int, int]
 
 
 @dataclass(slots=True)
@@ -84,6 +110,10 @@ class EventRecord:
     end_frame: int | None = None
     end_time: float | None = None
     duration_seconds: float = 0.0
+    last_evidence_frame: int | None = None
+    last_evidence_time: float | None = None
+    evidence_duration_seconds: float = 0.0
+    confirmed_latched: bool = False
     max_area_px: int = 0
     max_displacement_px: float = 0.0
     max_displacement_mm: float | None = None
@@ -104,6 +134,7 @@ class DetectionResult:
     transition: str | None
     health_transition: str | None
     registration: RegistrationResult
+    frame_quality: FrameQuality
     vision_health: VisionHealth
     alert_armed: bool
     metrics: CandidateMetrics
@@ -143,6 +174,7 @@ class PieceShiftDetector:
         self._stabilizer: BedStabilizer | None = None
         self._roi: np.ndarray | None = None
         self._registration_mask: np.ndarray | None = None
+        self._registration_patches: list[np.ndarray] = []
         self._ignore_mask: np.ndarray | None = None
         self._part_seed_masks: list[np.ndarray] = []
         self._metric_homography: np.ndarray | None = None
@@ -234,6 +266,20 @@ class PieceShiftDetector:
         assert self._stabilizer is not None
         registration = self._stabilizer.align(frame)
         current = registration.frame
+        assert self._roi is not None
+        assert self._registration_mask is not None
+        quality_reference = (
+            self._previous
+            if self._previous is not None
+            else self._stabilizer.reference
+        )
+        frame_quality = measure_frame_quality(
+            current,
+            quality_reference,
+            self._roi,
+            self._registration_mask,
+            self.config,
+        )
 
         if registration.ok:
             self._registration_failures = 0
@@ -244,7 +290,9 @@ class PieceShiftDetector:
                 return None
 
         self._health, health_transition = self._health_monitor.update(
-            registration, baseline_ready=self.ready
+            registration,
+            frame_quality,
+            baseline_ready=self.ready,
         )
         if self.ready and not self._health.confirmation_allowed:
             self._alert_armed_at = max(
@@ -265,7 +313,10 @@ class PieceShiftDetector:
                 self._previous = current.copy()
                 assert self._registration_mask is not None
                 self._stabilizer = BedStabilizer(
-                    median, self._registration_mask, self.config
+                    median,
+                    self._registration_mask,
+                    self.config,
+                    self._registration_patches,
                 )
                 self._health = self._health_monitor.reset()
                 self.state = DetectorState.STABLE
@@ -371,6 +422,7 @@ class PieceShiftDetector:
             transition=transition,
             health_transition=health_transition,
             registration=registration,
+            frame_quality=frame_quality,
             vision_health=self._health,
             alert_armed=self.alert_armed,
             metrics=metrics,
@@ -413,9 +465,19 @@ class PieceShiftDetector:
                 + "; ".join(self._mask_diagnostics.issues)
             )
         self._part_seed_masks = scaled_spec.build_part_seeds(frame.shape[:2], self._roi)
+        self._registration_patches = scaled_spec.build_registration_patches(
+            frame.shape[:2],
+            self._roi,
+            self._registration_mask,
+        )
         if scaled_spec.metric_calibration is not None:
             self._metric_homography = scaled_spec.metric_calibration.homography()
-        self._stabilizer = BedStabilizer(frame, self._registration_mask, self.config)
+        self._stabilizer = BedStabilizer(
+            frame,
+            self._registration_mask,
+            self.config,
+            self._registration_patches,
+        )
 
     def _begin_scene_warmup(
         self, frame: np.ndarray, frame_index: int, time_seconds: float
@@ -441,17 +503,31 @@ class PieceShiftDetector:
         self._alert_armed_at = float("inf")
         self.state = DetectorState.WARMUP
         assert self._registration_mask is not None
-        self._stabilizer = BedStabilizer(frame, self._registration_mask, self.config)
+        self._stabilizer = BedStabilizer(
+            frame,
+            self._registration_mask,
+            self.config,
+            self._registration_patches,
+        )
         self._warmup.append(frame.copy())
 
     def _resize(self, frame: np.ndarray) -> np.ndarray:
         self._source_width = frame.shape[1]
-        if self.config.max_width <= 0 or frame.shape[1] <= self.config.max_width:
+        height, width = frame.shape[:2]
+        scales = [1.0]
+        if self.config.max_width > 0:
+            scales.append(self.config.max_width / max(1, width))
+        if self.config.max_working_diagonal_px > 0:
+            scales.append(
+                self.config.max_working_diagonal_px
+                / max(1.0, float(np.hypot(width, height)))
+            )
+        scale = min(scales)
+        if scale >= 1.0:
             return frame
-        scale = self.config.max_width / frame.shape[1]
         return cv2.resize(
             frame,
-            (self.config.max_width, round(frame.shape[0] * scale)),
+            (max(1, round(width * scale)), max(1, round(height * scale))),
             interpolation=cv2.INTER_AREA,
         )
 
@@ -522,6 +598,20 @@ class PieceShiftDetector:
         contours, _ = cv2.findContours(
             diff_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
         )
+        baseline_sparse = _build_sparse_flow_field(
+            baseline_gray,
+            current_gray,
+            self._roi,
+            self.config,
+            max_corners=self.config.sparse_global_max_corners,
+        )
+        previous_sparse = _build_sparse_flow_field(
+            previous_gray,
+            current_gray,
+            self._roi,
+            self.config,
+            max_corners=self.config.sparse_global_max_corners,
+        )
 
         candidates: list[CandidateMetrics] = []
         candidate_masks: dict[int, np.ndarray] = {}
@@ -562,12 +652,12 @@ class PieceShiftDetector:
                 support_bbox = (x, y, width, height)
             display_bbox = _union_bbox(support_bbox, (x, y, width, height))
 
-            _, _, mass_displacement, _ = _sparse_translation(
-                baseline_gray,
-                current_gray,
+            mass_pose = _pose_from_sparse_flow(
+                baseline_sparse,
                 support,
                 self.config,
             )
+            mass_displacement = mass_pose.displacement
             support_x, support_y, support_width, support_height = support_bbox
             anchor_start = support_y + round(
                 support_height * (1.0 - self.config.anchor_band_ratio)
@@ -578,33 +668,20 @@ class PieceShiftDetector:
             anchor = support.copy()
             anchor[:anchor_start, :] = 0
             anchor = cv2.bitwise_and(anchor, self._roi)
-            raw_dx, raw_dy, raw_anchor_motion, anchor_coherence = _sparse_translation(
-                previous_gray,
-                current_gray,
+            anchor_pose = _pose_from_sparse_flow(
+                previous_sparse,
                 anchor,
                 self.config,
             )
-            outer = cv2.dilate(
+            raw_dx = anchor_pose.dx
+            raw_dy = anchor_pose.dy
+            raw_anchor_motion = anchor_pose.displacement
+            anchor_coherence = anchor_pose.coherence
+            local_bed = _distance_annulus(
                 support,
-                cv2.getStructuringElement(
-                    cv2.MORPH_ELLIPSE,
-                    (
-                        self.config.kernel_px(101, shape),
-                        self.config.kernel_px(101, shape),
-                    ),
-                ),
+                self.config.kernel_px(101, shape),
+                self.config.kernel_px(25, shape),
             )
-            inner = cv2.dilate(
-                support,
-                cv2.getStructuringElement(
-                    cv2.MORPH_ELLIPSE,
-                    (
-                        self.config.kernel_px(25, shape),
-                        self.config.kernel_px(25, shape),
-                    ),
-                ),
-            )
-            local_bed = cv2.bitwise_and(outer, cv2.bitwise_not(inner))
             local_bed = cv2.bitwise_and(local_bed, self._roi)
             changed_union = cv2.bitwise_or(diff_mask, previous_mask)
             local_bed = cv2.bitwise_and(
@@ -622,12 +699,15 @@ class PieceShiftDetector:
                     )
                 ),
             )
-            bed_dx, bed_dy, local_bed_motion, bed_coherence = _sparse_translation(
-                previous_gray,
-                current_gray,
+            bed_pose = _pose_from_sparse_flow(
+                previous_sparse,
                 local_bed,
                 self.config,
             )
+            bed_dx = bed_pose.dx
+            bed_dy = bed_pose.dy
+            local_bed_motion = bed_pose.displacement
+            bed_coherence = bed_pose.coherence
             if local_bed_motion > self.config.px(
                 self.config.max_local_bed_motion_px, shape
             ):
@@ -774,6 +854,9 @@ class PieceShiftDetector:
                 f"filamentarity {filamentarity:.2f}",
                 f"seed change {seed_change_ratio:.3f}",
                 f"contact-loss score {contact_loss_score:.2f}",
+                f"rigid pose {mass_pose.inlier_ratio:.2f} inliers/"
+                f"{mass_pose.rotation_deg:.1f}deg/"
+                f"{mass_pose.scale:.3f}x",
             ]
             if gates:
                 reasons.append("gated: " + "; ".join(gates))
@@ -806,6 +889,11 @@ class PieceShiftDetector:
                 filamentarity=filamentarity,
                 seed_change_ratio=seed_change_ratio,
                 contact_loss_score=float(_clamp(contact_loss_score)),
+                rigid_rotation_deg=mass_pose.rotation_deg,
+                rigid_scale=mass_pose.scale,
+                rigid_inlier_ratio=mass_pose.inlier_ratio,
+                rigid_reprojection_error=mass_pose.reprojection_error,
+                rigid_points=mass_pose.points,
                 centroid_x=support_x + support_width / 2.0,
                 centroid_y=support_y + support_height / 2.0,
                 part_seed_index=part_seed_index,
@@ -1222,6 +1310,8 @@ class PieceShiftDetector:
                 max_displacement_px=metrics.displacement_px,
                 max_displacement_mm=metrics.displacement_mm,
                 max_score=route_score,
+                last_evidence_frame=frame_index,
+                last_evidence_time=time_seconds,
                 reason=event_reason,
             )
             self.state = DetectorState.PRE_ALERT
@@ -1231,24 +1321,25 @@ class PieceShiftDetector:
 
         if self._active_event is not None:
             event = self._active_event
-            event.max_area_px = max(event.max_area_px, metrics.area_px)
-            event.max_displacement_px = max(
-                event.max_displacement_px, metrics.displacement_px
-            )
-            if metrics.displacement_mm is not None:
-                event.max_displacement_mm = max(
-                    event.max_displacement_mm or 0.0,
-                    metrics.displacement_mm,
-                )
-            route_score = (
-                max(metrics.score, metrics.contact_loss_score)
-                if event.trigger_type == "contact_loss"
-                else metrics.score
-            )
-            if route_score > event.max_score:
-                event.max_score = route_score
-                event.reason = metrics.reason
             event.duration_seconds = max(0.0, time_seconds - event.pre_alert_time)
+            if metrics.track_id == event.track_id:
+                event.max_area_px = max(event.max_area_px, metrics.area_px)
+                event.max_displacement_px = max(
+                    event.max_displacement_px, metrics.displacement_px
+                )
+                if metrics.displacement_mm is not None:
+                    event.max_displacement_mm = max(
+                        event.max_displacement_mm or 0.0,
+                        metrics.displacement_mm,
+                    )
+                route_score = (
+                    max(metrics.score, metrics.contact_loss_score)
+                    if event.trigger_type == "contact_loss"
+                    else metrics.score
+                )
+                if route_score > event.max_score:
+                    event.max_score = route_score
+                    event.reason = metrics.reason
 
         if (
             self.state == DetectorState.PRE_ALERT
@@ -1286,6 +1377,9 @@ class PieceShiftDetector:
                 else first_confirm.metrics.reason
             )
             self._active_event.status = "confirmed_shift"
+            self._active_event.confirmed_latched = (
+                self.config.latch_confirmed_until_reset
+            )
             self.state = DetectorState.CONFIRMED_SHIFT
             transition = "confirmed_shift"
 
@@ -1294,6 +1388,13 @@ class PieceShiftDetector:
             if evidence_present:
                 self._clear_count = 0
                 self._last_evidence_time = time_seconds
+                if self._active_event is not None:
+                    self._active_event.last_evidence_frame = frame_index
+                    self._active_event.last_evidence_time = time_seconds
+                    self._active_event.evidence_duration_seconds = max(
+                        0.0,
+                        time_seconds - self._active_event.first_evidence_time,
+                    )
             else:
                 self._clear_count += 1
             evidence_age = (
@@ -1302,6 +1403,14 @@ class PieceShiftDetector:
                 else float("inf")
             )
             if (
+                self.state == DetectorState.CONFIRMED_SHIFT
+                and self.config.latch_confirmed_until_reset
+            ):
+                # A confirmed physical shift is a job-level safety condition.
+                # Evidence may disappear when the part leaves the ROI, but the
+                # alert must remain latched until an explicit reset/new scene.
+                self._clear_count = 0
+            elif (
                 self._clear_count >= self.config.clear_frames
                 and evidence_age >= self.config.clear_seconds
             ):
@@ -1338,6 +1447,24 @@ class PieceShiftDetector:
             blockers.append(
                 f"displacement {metrics.displacement_px:.2f}px"
                 f"<{pause_displacement:.2f}px"
+            )
+        if metrics.rigid_points < self.config.pause_min_rigid_points:
+            blockers.append(
+                "insufficient rigid-pose points "
+                f"{metrics.rigid_points}<{self.config.pause_min_rigid_points}"
+            )
+        elif metrics.rigid_inlier_ratio < self.config.pause_min_rigid_inlier_ratio:
+            blockers.append(
+                "rigid-pose inliers "
+                f"{metrics.rigid_inlier_ratio:.2f}<"
+                f"{self.config.pause_min_rigid_inlier_ratio:.2f}"
+            )
+        if (
+            abs(metrics.rigid_scale - 1.0)
+            > self.config.pause_max_rigid_scale_error
+        ):
+            blockers.append(
+                "apparent scale change is inconsistent with bed-plane motion"
             )
         if (
             self._active_event is not None
@@ -1506,69 +1633,191 @@ def _gradient(gray: np.ndarray) -> np.ndarray:
     return np.clip(cv2.magnitude(x, y), 0, 255).astype(np.uint8)
 
 
-def _sparse_translation(
+def _distance_annulus(
+    mask: np.ndarray,
+    outer_kernel_size: int,
+    inner_kernel_size: int,
+) -> np.ndarray:
+    """Approximate two large elliptical dilations with one linear-time pass."""
+
+    outside = (mask == 0).astype(np.uint8)
+    distance = cv2.distanceTransform(outside, cv2.DIST_L2, 3)
+    outer_radius = max(0.5, (outer_kernel_size - 1) / 2.0)
+    inner_radius = max(0.5, (inner_kernel_size - 1) / 2.0)
+    return np.where(
+        (distance <= outer_radius) & (distance > inner_radius),
+        255,
+        0,
+    ).astype(np.uint8)
+
+
+def _sparse_rigid_pose(
     baseline: np.ndarray,
     current: np.ndarray,
     mask: np.ndarray,
     config: DetectorConfig,
-) -> tuple[float, float, float, float]:
-    shape = baseline.shape[:2]
+) -> SparseRigidPose:
+    field = _build_sparse_flow_field(
+        baseline,
+        current,
+        mask,
+        config,
+        max_corners=config.sparse_max_corners,
+    )
+    return _pose_from_sparse_flow(field, mask, config)
+
+
+def _build_sparse_flow_field(
+    first: np.ndarray,
+    second: np.ndarray,
+    mask: np.ndarray,
+    config: DetectorConfig,
+    *,
+    max_corners: int,
+) -> SparseFlowField:
+    """Track a shared feature field once, then reuse it for every candidate."""
+
+    shape = first.shape[:2]
+    empty = np.empty((0, 2), dtype=np.float32)
     min_distance = max(3, round(config.px(5.0, shape, minimum=3.0)))
     block_size = config.kernel_px(5, shape)
     window_size = config.kernel_px(25, shape, minimum=15)
     points = cv2.goodFeaturesToTrack(
-        baseline,
-        maxCorners=config.sparse_max_corners,
+        first,
+        maxCorners=max_corners,
         qualityLevel=0.01,
         minDistance=min_distance,
         mask=mask,
         blockSize=block_size,
     )
     if points is None or len(points) < 6:
-        return 0.0, 0.0, 0.0, 0.0
+        return SparseFlowField(empty, empty, shape)
     forward, status_forward, _ = cv2.calcOpticalFlowPyrLK(
-        baseline,
-        current,
+        first,
+        second,
         points,
         None,
         winSize=(window_size, window_size),
         maxLevel=3,
     )
     if forward is None:
-        return 0.0, 0.0, 0.0, 0.0
+        return SparseFlowField(empty, empty, shape)
     backward, status_backward, _ = cv2.calcOpticalFlowPyrLK(
-        current,
-        baseline,
+        second,
+        first,
         forward,
         None,
         winSize=(window_size, window_size),
         maxLevel=3,
     )
     if backward is None:
-        return 0.0, 0.0, 0.0, 0.0
+        return SparseFlowField(empty, empty, shape)
     fb_error = np.linalg.norm(points - backward, axis=2).reshape(-1)
     valid = (
         (status_forward.reshape(-1) > 0)
         & (status_backward.reshape(-1) > 0)
         & (fb_error <= config.px(config.sparse_fb_error, shape, minimum=0.75))
     )
-    vectors = (forward - points).reshape(-1, 2)[valid]
+    source = points.reshape(-1, 2)[valid]
+    target = forward.reshape(-1, 2)[valid]
+    return SparseFlowField(source, target, shape)
+
+
+def _pose_from_sparse_flow(
+    field: SparseFlowField,
+    mask: np.ndarray,
+    config: DetectorConfig,
+) -> SparseRigidPose:
+    if len(field.source) < 5:
+        return SparseRigidPose()
+    rounded = np.rint(field.source).astype(np.int32)
+    rounded[:, 0] = np.clip(rounded[:, 0], 0, mask.shape[1] - 1)
+    rounded[:, 1] = np.clip(rounded[:, 1], 0, mask.shape[0] - 1)
+    selected = mask[rounded[:, 1], rounded[:, 0]] > 0
+    source = field.source[selected]
+    target = field.target[selected]
+    vectors = target - source
     if len(vectors) < 5:
-        return 0.0, 0.0, 0.0, 0.0
+        return SparseRigidPose()
     median = np.median(vectors, axis=0)
     residual = np.linalg.norm(vectors - median, axis=1)
     mad = float(np.median(np.abs(residual - np.median(residual))))
-    inliers = vectors[residual <= max(config.px(1.5, shape, minimum=0.75), 3.5 * mad)]
-    if len(inliers) < 4:
-        return 0.0, 0.0, 0.0, 0.0
-    median = np.median(inliers, axis=0)
-    magnitudes = np.linalg.norm(inliers, axis=1)
+    robust = residual <= max(
+        config.px(1.5, field.shape, minimum=0.75),
+        3.5 * mad,
+    )
+    inlier_vectors = vectors[robust]
+    inlier_source = source[robust]
+    inlier_target = target[robust]
+    if len(inlier_vectors) < 4:
+        return SparseRigidPose()
+    median = np.median(inlier_vectors, axis=0)
+    magnitudes = np.linalg.norm(inlier_vectors, axis=1)
     displacement = float(np.linalg.norm(median))
     coherence = float(
         np.clip(displacement / max(float(np.median(magnitudes)), 0.25), 0, 1)
     )
-    coherence *= min(1.0, len(inliers) / 15.0)
-    return float(median[0]), float(median[1]), displacement, coherence
+    coherence *= min(1.0, len(inlier_vectors) / 15.0)
+
+    rotation_deg = 0.0
+    scale = 1.0
+    pose_inlier_ratio = 0.0
+    reprojection_error = 0.0
+    affine, pose_inliers = cv2.estimateAffinePartial2D(
+        inlier_source,
+        inlier_target,
+        method=cv2.RANSAC,
+        ransacReprojThreshold=config.px(
+            config.ransac_reproj_threshold,
+            field.shape,
+            minimum=1.0,
+        ),
+        maxIters=2000,
+        confidence=0.995,
+        refineIters=10,
+    )
+    if affine is not None and pose_inliers is not None:
+        pose_selected = pose_inliers.reshape(-1) > 0
+        pose_inlier_ratio = float(np.mean(pose_selected))
+        a, b = float(affine[0, 0]), float(affine[1, 0])
+        scale = float(np.hypot(a, b))
+        rotation_deg = float(np.degrees(np.arctan2(b, a)))
+        if np.any(pose_selected):
+            projected = cv2.transform(
+                inlier_source.reshape(-1, 1, 2),
+                affine,
+            ).reshape(-1, 2)
+            reprojection_error = float(
+                np.median(
+                    np.linalg.norm(
+                        projected[pose_selected] - inlier_target[pose_selected],
+                        axis=1,
+                    )
+                )
+            )
+    return SparseRigidPose(
+        dx=float(median[0]),
+        dy=float(median[1]),
+        displacement=displacement,
+        coherence=coherence,
+        rotation_deg=rotation_deg,
+        scale=scale,
+        inlier_ratio=pose_inlier_ratio,
+        reprojection_error=reprojection_error,
+        points=len(inlier_vectors),
+    )
+
+
+def _sparse_translation(
+    baseline: np.ndarray,
+    current: np.ndarray,
+    mask: np.ndarray,
+    config: DetectorConfig,
+) -> tuple[float, float, float, float]:
+    """Compatibility wrapper for callers that only need translation."""
+
+    pose = _sparse_rigid_pose(baseline, current, mask, config)
+    return pose.dx, pose.dy, pose.displacement, pose.coherence
 
 
 def _dense_motion(flow: np.ndarray, mask: np.ndarray) -> tuple[float, float]:

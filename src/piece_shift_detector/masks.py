@@ -213,6 +213,54 @@ class MaskSpec:
             masks.append(cv2.bitwise_and(mask, roi))
         return masks
 
+    def build_registration_patches(
+        self,
+        shape: tuple[int, int],
+        roi: np.ndarray,
+        registration: np.ndarray,
+    ) -> list[np.ndarray]:
+        """Build independently audited bed-reference regions.
+
+        Explicit ``registration_polygons`` remain separate. When only the
+        automatic perimeter band is available, it is split into quadrants so a
+        moving carriage, reflection, or occluded corner cannot be hidden by the
+        aggregate registration error.
+        """
+
+        height, width = shape
+        explicit = list(self.registration_polygons)
+        if self.registration_polygon:
+            explicit.append(self.registration_polygon)
+
+        patches: list[np.ndarray] = []
+        if explicit:
+            for polygon in explicit:
+                if len(polygon) < 3:
+                    raise ValueError(
+                        "registration_polygons entries need at least three points"
+                    )
+                patch = np.zeros(shape, dtype=np.uint8)
+                cv2.fillPoly(patch, [np.asarray(polygon, np.int32)], 255)
+                patch = cv2.bitwise_and(patch, registration)
+                if np.count_nonzero(patch) >= 16:
+                    patches.append(patch)
+            return patches or [registration.copy()]
+
+        mid_x = width // 2
+        mid_y = height // 2
+        for x0, y0, x1, y1 in (
+            (0, 0, mid_x, mid_y),
+            (mid_x, 0, width, mid_y),
+            (0, mid_y, mid_x, height),
+            (mid_x, mid_y, width, height),
+        ):
+            patch = np.zeros(shape, dtype=np.uint8)
+            patch[y0:y1, x0:x1] = registration[y0:y1, x0:x1]
+            patch = cv2.bitwise_and(patch, roi)
+            if np.count_nonzero(patch) >= 16:
+                patches.append(patch)
+        return patches or [registration.copy()]
+
     @staticmethod
     def diagnose(
         frame: np.ndarray,
