@@ -15,7 +15,9 @@ class DetectorConfig:
     # Input / baseline
     max_width: int = 1280
     warmup_frames: int = 24
+    warmup_recent_frames: int = 3
     baseline_alpha: float = 0.006
+    growth_baseline_alpha: float = 0.16
     roi_margin_ratio: float = 0.05
     registration_band_ratio: float = 0.14
 
@@ -45,6 +47,15 @@ class DetectorConfig:
     min_previous_motion_px: float = 0.65
     min_flow_coherence: float = 0.42
     min_pair_balance: float = 0.18
+    anchor_band_ratio: float = 0.32
+    min_pre_anchor_shift_px: float = 1.2
+    min_confirm_anchor_shift_px: float = 2.8
+    min_anchor_coherence: float = 0.38
+    strong_pre_residual_px: float = 1.8
+    strong_pre_raw_anchor_px: float = 20.0
+    strong_pre_min_bbox_height_ratio: float = 0.0
+    strong_confirm_residual_px: float = 12.0
+    persistent_confirm_mass_px: float = 8.0
     sparse_max_corners: int = 220
     sparse_fb_error: float = 1.75
 
@@ -58,6 +69,7 @@ class DetectorConfig:
     clear_frames: int = 12
     cooldown_frames: int = 15
     registration_failure_grace: int = 4
+    scene_reset_failures: int = 6
 
     # Audit
     flow_grid_step: int = 20
@@ -73,4 +85,3 @@ class DetectorConfig:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
-

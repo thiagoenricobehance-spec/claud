@@ -25,6 +25,10 @@ FRAME_FIELDS = [
     "displacement_dx",
     "displacement_dy",
     "displacement_px",
+    "raw_anchor_motion_px",
+    "local_bed_motion_px",
+    "mass_displacement_px",
+    "anchor_coherence",
     "previous_motion_px",
     "flow_coherence",
     "pair_balance",
@@ -78,6 +82,10 @@ class AuditWriter:
                 "displacement_dx": f"{metrics.displacement_dx:.4f}",
                 "displacement_dy": f"{metrics.displacement_dy:.4f}",
                 "displacement_px": f"{metrics.displacement_px:.4f}",
+                "raw_anchor_motion_px": f"{metrics.raw_anchor_motion_px:.4f}",
+                "local_bed_motion_px": f"{metrics.local_bed_motion_px:.4f}",
+                "mass_displacement_px": f"{metrics.mass_displacement_px:.4f}",
+                "anchor_coherence": f"{metrics.anchor_coherence:.4f}",
                 "previous_motion_px": f"{metrics.previous_motion_px:.4f}",
                 "flow_coherence": f"{metrics.flow_coherence:.4f}",
                 "pair_balance": f"{metrics.pair_balance:.4f}",
@@ -158,4 +166,3 @@ class AuditWriter:
             json.dumps(summary, indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
-

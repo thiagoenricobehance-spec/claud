@@ -18,9 +18,10 @@ verificação de saúde da câmera).
 2. **Estabilização em coordenadas da mesa** — ORB + homografia RANSAC usam uma
    faixa estática na borda da ROI. Se faltarem features, phase correlation
    corrige translação. Registros geometricamente implausíveis são rejeitados.
-3. **Baseline robusto** — a mediana do período de aquecimento remove elementos
-   transitórios. Depois, uma EMA lenta adapta luz/crescimento, congelando a área
-   suspeita.
+3. **Baseline robusto e recente** — o aquecimento valida vários frames, mas a
+   mediana usa apenas os últimos frames para não criar uma peça "fantasma" em
+   timelapses. Uma EMA lenta adapta o fundo; crescimento com base fixa recebe
+   adaptação mais rápida.
 4. **Normalização fotométrica** — ganho e offset globais do canal de luminância
    são compensados usando a faixa estática da mesa.
 5. **Dois diffs** — atual × baseline mede estado deslocado; atual × anterior
@@ -28,11 +29,16 @@ verificação de saúde da câmera).
 6. **Objeto/massa** — componentes conectados passam por área, aspecto, extent e
    solidity. O detector procura um par de massa "desocupada/ocupada", típico de
    translação, em vez de aceitar qualquer pixel diferente.
-7. **Movimento residual** — Lucas–Kanade baseline × atual estima o deslocamento
-   acumulado. Farnebäck anterior × atual estima movimento imediato e coerência.
+7. **Âncora de contato** — Lucas–Kanade rastreia a faixa inferior da massa entre
+   o frame anterior e o atual. O movimento da mesa ao redor da peça é estimado
+   separadamente e subtraído; a decisão usa o movimento residual peça − mesa.
+   O deslocamento da massa inteira contra o baseline permanece como evidência
+   de persistência.
 8. **Máquina de estados** — votação em janelas separa `pre_alert` de
    `confirmed_shift`; evidência transitória expira e entra em cooldown.
-9. **Auditoria** — cada transição salva imagens, métricas, CSV e JSON.
+9. **Cortes de cena** — falhas persistentes de registro reiniciam o aquecimento
+   em vez de transformar uma edição ou reposicionamento da câmera em alerta.
+10. **Auditoria** — cada transição salva imagens, métricas, CSV e JSON.
 
 Essa combinação reduz os falsos positivos mais comuns:
 
@@ -84,6 +90,30 @@ piece-shift-detector video.mp4 \
   --debug-video
 ```
 
+Configuração reproduzível do `videoteste.mp4` enviado:
+
+```bash
+piece-shift-detector videoteste.mp4 \
+  --output runs/videoteste-real \
+  --start 101.45 --end 102.15 \
+  --sample-fps 60 \
+  --roi-file config/videoteste.roi.json \
+  --debug-video --json-lines
+```
+
+Resultado medido na fonte de 60 FPS:
+
+| Estado | Frame | Tempo | Evidência principal |
+|---|---:|---:|---|
+| `pre_alert` | 6118 | 101,966667 s | 23,02 px residuais |
+| `confirmed_shift` | 6122 | 102,033333 s | 77,65 px residuais |
+
+Os frames imediatamente anteriores ficaram abaixo de 0,34 px de movimento
+residual. Portanto, 101,966667 s é o primeiro frame do arquivo com evidência
+mensurável; antecipar além dele exigiria prever o evento e aumentaria falsos
+positivos. Em produção, 30–60 FPS podem ser usados por um gate leve de
+pré-alerta, mantendo a análise completa em cadência menor ou em modo burst.
+
 O aquecimento começa em `--start`. Para produção, é melhor começar antes do
 evento e fornecer pelo menos alguns segundos estáveis. Em um stream contínuo,
 alimente `PieceShiftDetector.process(frame, frame_index, time_seconds)`
@@ -115,7 +145,8 @@ Cada snapshot contém:
 
 `events.csv` e `summary.json` incluem o frame/tempo em que cada estado foi
 ativado, a primeira evidência que contribuiu para a votação, duração, maior
-área, deslocamento máximo, score e motivo.
+área, deslocamento máximo, movimento bruto da âncora, movimento local da mesa,
+score e motivo. `summary.json` também informa `scene_resets`.
 
 ## ROI e máscara
 
@@ -153,6 +184,15 @@ Depois:
   à vibração e à compressão.
 - `min_confirm_shift_px`: 3,5–6 px é uma faixa conservadora em 720p. Escale com
   a resolução e com a distância câmera–mesa.
+- `min_pre_anchor_shift_px`: movimento residual mínimo da base da peça para a
+  votação normal; 1,2 px é útil quando há estabilização local saudável.
+- `strong_pre_raw_anchor_px`: exige um salto bruto grande para liberar
+  `pre_alert` imediato. O residual, massa, coerência e par ocupado/desocupado
+  ainda precisam concordar.
+- `strong_confirm_residual_px`: confirmação imediata somente para deslocamentos
+  residuais muito fortes; o default é 12 px.
+- `growth_baseline_alpha`: aumenta a adaptação apenas quando a massa cresce mas
+  a âncora de contato permanece fixa.
 - `pre_alert_score`: 0,42–0,52. Suba se o bico gerar pré-alertas.
 - `confirmed_score`: 0,66–0,78. Para pausa automática, prefira a metade alta.
 - `pre_hits`: 2 em 4 antecipa sem reagir a um frame único.
@@ -172,11 +212,11 @@ Com `--json-lines`, apenas transições são emitidas:
 {
   "event": "confirmed_shift",
   "frame_index": 3059,
-  "time_seconds": 101.967,
-  "score": 0.78,
-  "displacement_px": 6.4,
-  "bbox": [412, 286, 104, 81],
-  "reason": "coherent mass displacement ..."
+  "time_seconds": 101.96666666666667,
+  "score": 0.90,
+  "displacement_px": 23.02,
+  "bbox": [705, 277, 256, 264],
+  "reason": "bed-contact displacement ..."
 }
 ```
 
@@ -208,7 +248,8 @@ pip install -e ".[dev]"
 pytest -q
 ```
 
-Os testes sintéticos cobrem deslocamento real, vibração global, variação de luz
-e passagem transitória do bico. O vídeo real deve virar um teste de regressão
-privado, com expectativa de `pre_alert` antes de 101,967 s e confirmação logo
-depois.
+Os quatro testes sintéticos cobrem deslocamento real, vibração global, variação
+de luz, passagem transitória do bico, crescimento vertical com base fixa e
+corte brusco de cena. O vídeo real foi validado separadamente, sem ser
+adicionado ao repositório: todas as janelas anteriores a 101,95 s terminaram
+sem alerta; o evento real gerou os dois níveis nos tempos documentados acima.

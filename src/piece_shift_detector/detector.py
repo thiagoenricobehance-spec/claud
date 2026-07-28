@@ -30,6 +30,10 @@ class CandidateMetrics:
     displacement_dx: float = 0.0
     displacement_dy: float = 0.0
     displacement_px: float = 0.0
+    raw_anchor_motion_px: float = 0.0
+    local_bed_motion_px: float = 0.0
+    mass_displacement_px: float = 0.0
+    anchor_coherence: float = 0.0
     previous_motion_px: float = 0.0
     flow_coherence: float = 0.0
     pair_balance: float = 0.0
@@ -116,6 +120,7 @@ class PieceShiftDetector:
         self._clear_count = 0
         self._cooldown_count = 0
         self._registration_failures = 0
+        self._scene_resets = 0
 
     @property
     def events(self) -> list[EventRecord]:
@@ -124,6 +129,10 @@ class PieceShiftDetector:
     @property
     def ready(self) -> bool:
         return self._baseline_float is not None
+
+    @property
+    def scene_resets(self) -> int:
+        return self._scene_resets
 
     def process(
         self, frame: np.ndarray, frame_index: int, time_seconds: float
@@ -136,10 +145,23 @@ class PieceShiftDetector:
         registration = self._stabilizer.align(frame)
         current = registration.frame
 
+        if registration.ok:
+            self._registration_failures = 0
+        else:
+            self._registration_failures += 1
+            if self._registration_failures >= self.config.scene_reset_failures:
+                self._begin_scene_warmup(frame, frame_index, time_seconds)
+                return None
+
         if not self.ready:
             self._warmup.append(current)
             if len(self._warmup) >= self.config.warmup_frames:
-                median = np.median(np.stack(self._warmup), axis=0).astype(np.uint8)
+                recent_count = max(
+                    1, min(self.config.warmup_recent_frames, len(self._warmup))
+                )
+                median = np.median(
+                    np.stack(self._warmup[-recent_count:]), axis=0
+                ).astype(np.uint8)
                 self._baseline_float = median.astype(np.float32)
                 self._previous = current.copy()
                 assert self._registration_mask is not None
@@ -154,11 +176,6 @@ class PieceShiftDetector:
         assert self._roi is not None
         baseline = np.clip(self._baseline_float, 0, 255).astype(np.uint8)
         previous = self._previous
-
-        if registration.ok:
-            self._registration_failures = 0
-        else:
-            self._registration_failures += 1
 
         normalized_current = _photometric_align(
             current, baseline, self._registration_mask
@@ -186,6 +203,7 @@ class PieceShiftDetector:
         metrics, candidate_mask = self._best_candidate(
             baseline,
             normalized_current,
+            normalized_previous,
             diff_score,
             diff_mask,
             previous_score,
@@ -198,7 +216,7 @@ class PieceShiftDetector:
         event_for_result = self._active_event
         if transition in ("confirmed_shift_ended", "pre_alert_cleared") and self._events:
             event_for_result = self._events[-1]
-        self._adapt_baseline(normalized_current, candidate_mask)
+        self._adapt_baseline(normalized_current, candidate_mask, metrics)
         self._previous = current.copy()
 
         diff_overlay = _diff_overlay(current, diff_mask, metrics.bbox)
@@ -245,6 +263,29 @@ class PieceShiftDetector:
         self._stabilizer = BedStabilizer(
             frame, self._registration_mask, self.config
         )
+
+    def _begin_scene_warmup(
+        self, frame: np.ndarray, frame_index: int, time_seconds: float
+    ) -> None:
+        """Relearn the reference after a persistent cut or camera reposition."""
+
+        if self._active_event is not None:
+            self._close_event(frame_index, time_seconds)
+        self._warmup.clear()
+        self._baseline_float = None
+        self._previous = None
+        self._history.clear()
+        self._active_event = None
+        self._clear_count = 0
+        self._cooldown_count = 0
+        self._registration_failures = 0
+        self._scene_resets += 1
+        self.state = DetectorState.WARMUP
+        assert self._registration_mask is not None
+        self._stabilizer = BedStabilizer(
+            frame, self._registration_mask, self.config
+        )
+        self._warmup.append(frame.copy())
 
     def _resize(self, frame: np.ndarray) -> np.ndarray:
         self._source_width = frame.shape[1]
@@ -298,6 +339,7 @@ class PieceShiftDetector:
         self,
         baseline: np.ndarray,
         current: np.ndarray,
+        previous: np.ndarray,
         diff_score: np.ndarray,
         diff_mask: np.ndarray,
         previous_score: np.ndarray,
@@ -342,16 +384,63 @@ class PieceShiftDetector:
             support = cv2.dilate(component, dilation)
             support = cv2.bitwise_and(support, self._roi)
 
-            dx, dy, displacement, sparse_coherence = _sparse_translation(
+            _, _, mass_displacement, _ = _sparse_translation(
                 cv2.cvtColor(baseline, cv2.COLOR_BGR2GRAY),
                 cv2.cvtColor(current, cv2.COLOR_BGR2GRAY),
                 support,
                 self.config,
             )
+            anchor_start = y + round(
+                height * (1.0 - self.config.anchor_band_ratio)
+            )
+            anchor = cv2.bitwise_and(
+                support,
+                cv2.dilate(
+                    previous_mask,
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
+                ),
+            )
+            anchor[:anchor_start, :] = 0
+            anchor = cv2.bitwise_and(anchor, self._roi)
+            raw_dx, raw_dy, raw_anchor_motion, anchor_coherence = _sparse_translation(
+                cv2.cvtColor(previous, cv2.COLOR_BGR2GRAY),
+                cv2.cvtColor(current, cv2.COLOR_BGR2GRAY),
+                anchor,
+                self.config,
+            )
+            outer = cv2.dilate(
+                component,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (101, 101)),
+            )
+            inner = cv2.dilate(
+                component,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25)),
+            )
+            local_bed = cv2.bitwise_and(outer, cv2.bitwise_not(inner))
+            local_bed = cv2.bitwise_and(local_bed, self._roi)
+            changed_union = cv2.bitwise_or(diff_mask, previous_mask)
+            local_bed = cv2.bitwise_and(
+                local_bed,
+                cv2.bitwise_not(
+                    cv2.dilate(
+                        changed_union,
+                        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)),
+                    )
+                ),
+            )
+            bed_dx, bed_dy, local_bed_motion, _ = _sparse_translation(
+                cv2.cvtColor(previous, cv2.COLOR_BGR2GRAY),
+                cv2.cvtColor(current, cv2.COLOR_BGR2GRAY),
+                local_bed,
+                self.config,
+            )
+            dx = raw_dx - bed_dx
+            dy = raw_dy - bed_dy
+            displacement = float(np.hypot(dx, dy))
             previous_motion, dense_coherence = _dense_motion(
                 flow, cv2.bitwise_and(support, previous_mask)
             )
-            coherence = max(sparse_coherence, dense_coherence)
+            coherence = max(anchor_coherence, dense_coherence)
             pair_balance = _paired_change_balance(
                 baseline, current, support, self.config.min_diff_threshold
             )
@@ -361,8 +450,13 @@ class PieceShiftDetector:
             area_score = _clamp(area / max(1.0, min_area * 4.0))
             displacement_score = _ramp(
                 displacement,
+                self.config.min_pre_anchor_shift_px,
+                self.config.min_confirm_anchor_shift_px * 1.7,
+            )
+            mass_displacement_score = _ramp(
+                mass_displacement,
                 self.config.min_pre_shift_px,
-                self.config.min_confirm_shift_px * 1.7,
+                self.config.min_confirm_shift_px * 2.0,
             )
             motion_score = _ramp(
                 previous_motion,
@@ -375,17 +469,20 @@ class PieceShiftDetector:
             pair_score = _ramp(pair_balance, self.config.min_pair_balance, 0.82)
             object_score = 0.55 * _clamp(solidity) + 0.45 * _clamp(extent / 0.65)
             score = (
-                0.27 * displacement_score
-                + 0.17 * motion_score
-                + 0.17 * coherence_score
-                + 0.17 * pair_score
-                + 0.11 * area_score
-                + 0.11 * object_score
+                0.32 * displacement_score
+                + 0.08 * mass_displacement_score
+                + 0.16 * motion_score
+                + 0.14 * coherence_score
+                + 0.12 * pair_score
+                + 0.09 * area_score
+                + 0.09 * object_score
             )
 
             gates = []
-            if displacement < self.config.min_pre_shift_px:
-                gates.append("baseline displacement below minimum")
+            if displacement < self.config.min_pre_anchor_shift_px:
+                gates.append("bed-contact anchor stayed fixed")
+            if anchor_coherence < self.config.min_anchor_coherence:
+                gates.append("bed-contact motion not coherent")
             if pair_balance < self.config.min_pair_balance:
                 gates.append("no paired vacated/occupied mass")
             if coherence < self.config.min_flow_coherence:
@@ -398,9 +495,12 @@ class PieceShiftDetector:
                 score *= 0.42
 
             reasons = [
-                f"coherent mass displacement {displacement:.2f}px",
+                f"bed-contact displacement {displacement:.2f}px",
+                f"raw anchor {raw_anchor_motion:.2f}px",
+                f"local bed {local_bed_motion:.2f}px",
+                f"whole-mass displacement {mass_displacement:.2f}px",
                 f"paired-change balance {pair_balance:.2f}",
-                f"flow coherence {coherence:.2f}",
+                f"anchor coherence {anchor_coherence:.2f}",
             ]
             if gates:
                 reasons.append("gated: " + "; ".join(gates))
@@ -412,6 +512,10 @@ class PieceShiftDetector:
                 displacement_dx=dx,
                 displacement_dy=dy,
                 displacement_px=displacement,
+                raw_anchor_motion_px=raw_anchor_motion,
+                local_bed_motion_px=local_bed_motion,
+                mass_displacement_px=mass_displacement,
+                anchor_coherence=anchor_coherence,
                 previous_motion_px=previous_motion,
                 flow_coherence=coherence,
                 pair_balance=pair_balance,
@@ -445,16 +549,51 @@ class PieceShiftDetector:
             registration_ok
             or self._registration_failures <= self.config.registration_failure_grace
         )
-        pre_hit = bool(
+        normal_pre_hit = bool(
             registration_allowed
             and metrics.score >= self.config.pre_alert_score
-            and metrics.displacement_px >= self.config.min_pre_shift_px
+            and metrics.displacement_px >= self.config.min_pre_anchor_shift_px
+            and metrics.anchor_coherence >= self.config.min_anchor_coherence
         )
-        confirm_hit = bool(
+        bbox_height_ratio = 0.0
+        if metrics.bbox is not None:
+            _, _, bbox_width, bbox_height = metrics.bbox
+            bbox_height_ratio = bbox_height / max(1, bbox_width)
+        strong_pre_hit = bool(
+            registration_ok
+            and metrics.score >= self.config.pre_alert_score
+            and metrics.displacement_px >= self.config.strong_pre_residual_px
+            and metrics.raw_anchor_motion_px
+            >= self.config.strong_pre_raw_anchor_px
+            and metrics.mass_displacement_px >= self.config.min_confirm_shift_px
+            and metrics.anchor_coherence >= self.config.min_anchor_coherence
+            and metrics.pair_balance >= self.config.min_pair_balance
+            and bbox_height_ratio
+            >= self.config.strong_pre_min_bbox_height_ratio
+        )
+        pre_hit = normal_pre_hit or strong_pre_hit
+        normal_confirm_hit = bool(
             registration_ok
             and metrics.score >= self.config.confirmed_score
-            and metrics.displacement_px >= self.config.min_confirm_shift_px
+            and metrics.displacement_px >= self.config.min_confirm_anchor_shift_px
+            and metrics.anchor_coherence >= self.config.min_anchor_coherence
         )
+        strong_confirm_hit = bool(
+            normal_confirm_hit
+            and metrics.displacement_px >= self.config.strong_confirm_residual_px
+            and metrics.raw_anchor_motion_px
+            >= self.config.strong_confirm_residual_px
+            and metrics.pair_balance >= self.config.min_pair_balance
+        )
+        persistent_shift_hit = bool(
+            registration_ok
+            and self.state == DetectorState.PRE_ALERT
+            and metrics.mass_displacement_px
+            >= self.config.persistent_confirm_mass_px
+            and metrics.pair_balance >= self.config.min_pair_balance
+            and metrics.area_px > 0
+        )
+        confirm_hit = normal_confirm_hit or persistent_shift_hit
 
         if self.state == DetectorState.COOLDOWN:
             self._cooldown_count += 1
@@ -468,19 +607,37 @@ class PieceShiftDetector:
             item
             for item in list(self._history)[-self.config.pre_window :]
             if item.score >= self.config.pre_alert_score
-            and item.displacement_px >= self.config.min_pre_shift_px
+            and item.displacement_px >= self.config.min_pre_anchor_shift_px
+            and item.metrics.anchor_coherence >= self.config.min_anchor_coherence
         ]
-        confirm_evidence = [
-            item
-            for item in list(self._history)[-self.config.confirm_window :]
-            if item.score >= self.config.confirmed_score
-            and item.displacement_px >= self.config.min_confirm_shift_px
-        ]
+        confirm_evidence = []
+        for item in list(self._history)[-self.config.confirm_window :]:
+            after_pre_alert = bool(
+                self._active_event is not None
+                and item.frame_index > self._active_event.pre_alert_frame
+            )
+            anchor_confirm = (
+                after_pre_alert
+                and item.score >= self.config.confirmed_score
+                and item.displacement_px >= self.config.min_confirm_anchor_shift_px
+                and item.metrics.anchor_coherence >= self.config.min_anchor_coherence
+            )
+            displaced_state = (
+                self.state == DetectorState.PRE_ALERT
+                and after_pre_alert
+                and item.metrics.mass_displacement_px
+                >= self.config.persistent_confirm_mass_px
+                and item.metrics.pair_balance >= self.config.min_pair_balance
+                and item.metrics.area_px > 0
+            )
+            if anchor_confirm or displaced_state:
+                confirm_evidence.append(item)
 
         transition: str | None = None
+        entered_pre_alert = False
         if self.state == DetectorState.STABLE and pre_hit:
-            if len(pre_evidence) >= self.config.pre_hits:
-                first = pre_evidence[0]
+            if strong_pre_hit or len(pre_evidence) >= self.config.pre_hits:
+                first = evidence if strong_pre_hit else pre_evidence[0]
                 self._active_event = EventRecord(
                     event_id=len(self._events) + 1,
                     pre_alert_frame=frame_index,
@@ -494,6 +651,7 @@ class PieceShiftDetector:
                 )
                 self.state = DetectorState.PRE_ALERT
                 transition = "pre_alert"
+                entered_pre_alert = True
 
         if self._active_event is not None:
             event = self._active_event
@@ -506,9 +664,11 @@ class PieceShiftDetector:
                 event.reason = metrics.reason
             event.duration_seconds = max(0.0, time_seconds - event.pre_alert_time)
 
-        if self.state == DetectorState.PRE_ALERT:
-            if confirm_hit and len(confirm_evidence) >= self.config.confirm_hits:
-                first_confirm = confirm_evidence[0]
+        if self.state == DetectorState.PRE_ALERT and not entered_pre_alert:
+            if strong_confirm_hit or (
+                confirm_hit and len(confirm_evidence) >= self.config.confirm_hits
+            ):
+                first_confirm = evidence if strong_confirm_hit else confirm_evidence[0]
                 assert self._active_event is not None
                 self._active_event.confirmed_frame = frame_index
                 self._active_event.confirmed_time = time_seconds
@@ -549,7 +709,10 @@ class PieceShiftDetector:
         self._active_event = None
 
     def _adapt_baseline(
-        self, current: np.ndarray, candidate_mask: np.ndarray
+        self,
+        current: np.ndarray,
+        candidate_mask: np.ndarray,
+        metrics: CandidateMetrics,
     ) -> None:
         assert self._baseline_float is not None
         assert self._roi is not None
@@ -567,6 +730,17 @@ class PieceShiftDetector:
             alpha,
             mask=adapt_mask,
         )
+        if (
+            self.state == DetectorState.STABLE
+            and metrics.displacement_px < self.config.min_pre_anchor_shift_px
+            and np.any(candidate_mask)
+        ):
+            cv2.accumulateWeighted(
+                current.astype(np.float32),
+                self._baseline_float,
+                self.config.growth_baseline_alpha,
+                mask=candidate_mask,
+            )
 
 
 def _photometric_align(

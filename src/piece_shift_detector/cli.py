@@ -153,6 +153,7 @@ def main(argv: list[str] | None = None) -> int:
                 "source_frame_count": frame_count,
                 "sample_stride": stride,
                 "sample_fps_requested": args.sample_fps,
+                "scene_resets": detector.scene_resets,
             },
         )
 
@@ -167,4 +168,3 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
-

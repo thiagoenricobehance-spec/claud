@@ -48,6 +48,44 @@ def _frame(
     return frame
 
 
+def _growing_frame(
+    growth: int,
+    *,
+    camera_x: int = 0,
+    light: int = 0,
+) -> np.ndarray:
+    frame = _background()
+    left, base_y, width = 125, 150, 66
+    height = 34 + growth
+    top = base_y - height
+    cv2.rectangle(
+        frame,
+        (left, top),
+        (left + width, base_y),
+        (175, 70, 25),
+        -1,
+    )
+    for px in range(left + 5, left + width, 9):
+        cv2.line(
+            frame,
+            (px, top + 4),
+            (px, base_y - 4),
+            (220, 110, 35),
+            2,
+        )
+    if light:
+        frame = np.clip(frame.astype(np.int16) + light, 0, 255).astype(np.uint8)
+    if camera_x:
+        matrix = np.float32([[1, 0, camera_x], [0, 1, 0]])
+        frame = cv2.warpAffine(
+            frame,
+            matrix,
+            (WIDTH, HEIGHT),
+            borderMode=cv2.BORDER_REFLECT,
+        )
+    return frame
+
+
 def _config() -> DetectorConfig:
     return DetectorConfig(
         max_width=0,
@@ -123,3 +161,48 @@ def test_real_mass_shift_prealerts_before_confirmation() -> None:
     assert detector.events[0].max_displacement_px >= 3.0
     assert detector.events[0].status == "confirmed_shift"
 
+
+def test_vertical_growth_with_fixed_bed_contact_does_not_alert() -> None:
+    detector = _detector()
+    transitions: list[str] = []
+    for index in range(42):
+        growth = max(0, index - 10)
+        result = detector.process(
+            _growing_frame(
+                growth,
+                camera_x=(index % 3) - 1,
+                light=(index % 5) - 2,
+            ),
+            index,
+            index / 10,
+        )
+        if result and result.transition:
+            transitions.append(result.transition)
+    detector.finish(41, 4.1)
+    assert "pre_alert" not in transitions
+    assert "confirmed_shift" not in transitions
+
+
+def test_hard_scene_cut_rewarms_without_shift_alert() -> None:
+    config = _config()
+    config.scene_reset_failures = 3
+    detector = PieceShiftDetector(
+        config,
+        MaskSpec(bed_polygon=[(8, 8), (311, 8), (311, 231), (8, 231)]),
+    )
+    rng = np.random.default_rng(91)
+    scene_b = rng.integers(0, 256, (HEIGHT, WIDTH, 3), dtype=np.uint8)
+    cv2.circle(scene_b, (70, 65), 28, (20, 210, 210), -1)
+    transitions: list[str] = []
+    for index in range(40):
+        if index < 15:
+            frame = _frame()
+        else:
+            frame = scene_b.copy()
+        result = detector.process(frame, index, index / 10)
+        if result and result.transition:
+            transitions.append(result.transition)
+    detector.finish(39, 3.9)
+    assert detector.scene_resets >= 1
+    assert "pre_alert" not in transitions
+    assert "confirmed_shift" not in transitions
