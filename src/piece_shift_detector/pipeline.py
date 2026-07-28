@@ -15,6 +15,7 @@ from .masks import MaskSpec
 
 
 class AnalysisMode(str, Enum):
+    WARMUP = "warmup"
     NORMAL = "normal"
     BURST = "burst"
 
@@ -49,6 +50,7 @@ class PipelineResult:
 class PipelineStats:
     input_frames: int = 0
     analyzed_frames: int = 0
+    warmup_analysis_frames: int = 0
     normal_analysis_frames: int = 0
     burst_analysis_frames: int = 0
     gate_suspect_frames: int = 0
@@ -61,6 +63,7 @@ class PipelineStats:
         return {
             "input_frames": self.input_frames,
             "analyzed_frames": self.analyzed_frames,
+            "warmup_analysis_frames": self.warmup_analysis_frames,
             "normal_analysis_frames": self.normal_analysis_frames,
             "burst_analysis_frames": self.burst_analysis_frames,
             "gate_suspect_frames": self.gate_suspect_frames,
@@ -291,14 +294,19 @@ class AdaptiveShiftPipeline:
         *,
         config: DetectorConfig | None = None,
         mask_spec: MaskSpec | None = None,
+        warmup_fps: float | None = None,
         analysis_fps: float | None = None,
         burst_fps: float | None = None,
     ) -> None:
         self.detector = detector
         self.config = config or detector.config
+        self.warmup_fps = warmup_fps or self.config.warmup_fps
         self.analysis_fps = analysis_fps or self.config.analysis_fps
         self.burst_fps = burst_fps or self.config.burst_fps
-        if self.analysis_fps <= 0 or self.burst_fps < self.analysis_fps:
+        if (
+            self.analysis_fps <= 0
+            or not self.analysis_fps <= self.warmup_fps <= self.burst_fps
+        ):
             raise ValueError("pipeline FPS values are invalid")
         self.gate = FastMotionGate(self.config, mask_spec or detector.mask_spec)
         self.stats = PipelineStats()
@@ -347,12 +355,17 @@ class AdaptiveShiftPipeline:
             DetectorState.PRE_ALERT,
             DetectorState.CONFIRMED_SHIFT,
         )
-        mode = (
-            AnalysisMode.BURST
-            if detector_active or time_seconds <= self._burst_until
-            else AnalysisMode.NORMAL
-        )
-        target_fps = self.burst_fps if mode == AnalysisMode.BURST else self.analysis_fps
+        if not self.detector.ready:
+            mode = AnalysisMode.WARMUP
+        elif detector_active or time_seconds <= self._burst_until:
+            mode = AnalysisMode.BURST
+        else:
+            mode = AnalysisMode.NORMAL
+        target_fps = {
+            AnalysisMode.WARMUP: self.warmup_fps,
+            AnalysisMode.NORMAL: self.analysis_fps,
+            AnalysisMode.BURST: self.burst_fps,
+        }[mode]
         interval = 1.0 / target_fps
         due = bool(
             self._last_analysis_time is None
@@ -373,7 +386,9 @@ class AdaptiveShiftPipeline:
             self.stats.analysis_compute_seconds += perf_counter() - analysis_started
             self._last_analysis_time = time_seconds
             self.stats.analyzed_frames += 1
-            if mode == AnalysisMode.BURST:
+            if mode == AnalysisMode.WARMUP:
+                self.stats.warmup_analysis_frames += 1
+            elif mode == AnalysisMode.BURST:
                 self.stats.burst_analysis_frames += 1
             else:
                 self.stats.normal_analysis_frames += 1

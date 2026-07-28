@@ -40,6 +40,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Repeatable overlay exclusion: x,y,width,height",
     )
     parser.add_argument(
+        "--warmup-fps",
+        type=float,
+        help="Heavy-analysis cadence while acquiring/reacquiring a baseline",
+    )
+    parser.add_argument(
         "--analysis-fps",
         type=float,
         help="Heavy-analysis cadence while stable (default from config: 8)",
@@ -112,13 +117,17 @@ def main(argv: list[str] | None = None) -> int:
         mask_spec.bed_polygon = parse_polygon(args.roi)
     mask_spec.ignore_rects.extend(parse_rects(args.ignore_rect))
 
+    warmup_fps = args.warmup_fps or config.warmup_fps
     analysis_fps = args.analysis_fps or config.analysis_fps
     burst_fps = args.burst_fps or config.burst_fps
     if args.sample_fps is not None:
         if args.sample_fps <= 0:
             raise SystemExit("--sample-fps must be positive")
         analysis_fps = args.sample_fps
+        warmup_fps = args.sample_fps
         burst_fps = args.sample_fps
+    if warmup_fps < analysis_fps or warmup_fps > burst_fps:
+        raise SystemExit("--warmup-fps must be between analysis and burst FPS")
     if burst_fps < analysis_fps:
         raise SystemExit("--burst-fps cannot be below --analysis-fps")
 
@@ -138,6 +147,7 @@ def main(argv: list[str] | None = None) -> int:
         detector,
         config=config,
         mask_spec=mask_spec,
+        warmup_fps=warmup_fps,
         analysis_fps=analysis_fps,
         burst_fps=burst_fps,
     )
@@ -218,6 +228,7 @@ def main(argv: list[str] | None = None) -> int:
             "input_stride": input_stride,
             "effective_input_fps": effective_input_fps,
             "analysis_fps": analysis_fps,
+            "warmup_fps": warmup_fps,
             "burst_fps": burst_fps,
             "scene_resets": detector.scene_resets,
             "pipeline": pipeline.stats.to_dict(),
@@ -229,6 +240,7 @@ def main(argv: list[str] | None = None) -> int:
                 if detector.mask_diagnostics is not None
                 else None
             ),
+            "mask_profile_id": mask_spec.profile_id,
             "calibration": (
                 calibration_report.to_dict() if calibration_report is not None else None
             ),
@@ -282,7 +294,11 @@ def _print_transitions(result: Any, output: Any) -> None:
                     "displacement_mm": result.metrics.displacement_mm,
                     "bbox": result.metrics.bbox,
                     "track_id": result.metrics.track_id,
+                    "trigger_type": (
+                        result.event.trigger_type if result.event is not None else None
+                    ),
                     "vision_status": result.vision_health.status.value,
+                    "alert_armed": result.alert_armed,
                     "auto_pause_eligible": (result.safety.auto_pause_eligible),
                     "analysis_mode": output.mode.value,
                     "gate_score": output.gate.score,

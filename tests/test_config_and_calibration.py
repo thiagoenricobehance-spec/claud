@@ -94,6 +94,29 @@ def test_uniform_registration_region_fails_closed() -> None:
         )
 
 
+def test_registration_patches_are_merged_and_exclude_part_seed() -> None:
+    spec = MaskSpec(
+        profile_id="two-static-bed-patches",
+        bed_polygon=[(5, 5), (234, 5), (234, 174), (5, 174)],
+        registration_polygons=[
+            [(10, 10), (80, 10), (80, 60), (10, 60)],
+            [(155, 105), (225, 105), (225, 165), (155, 165)],
+        ],
+        part_seed_polygons=[[(35, 30), (65, 30), (65, 55), (35, 55)]],
+    )
+    roi, registration, _ = spec.build(
+        (HEIGHT, WIDTH),
+        margin_ratio=0.05,
+        registration_band_ratio=0.14,
+    )
+
+    assert spec.profile_id == "two-static-bed-patches"
+    assert roi[20, 20] == 255
+    assert registration[20, 20] == 255
+    assert registration[130, 180] == 255
+    assert registration[40, 50] == 0
+
+
 def test_metric_homography_converts_pixels_to_millimetres() -> None:
     calibration = MetricCalibration(
         image_points=[(0, 0), (100, 0), (100, 100), (0, 100)],

@@ -102,6 +102,7 @@ def test_gate_bursts_on_onset_and_heavy_detector_confirms() -> None:
     confirmed = next(index for name, index in transitions if name == "confirmed_shift")
     assert onset <= pre < confirmed
     assert pipeline.stats.analyzed_frames < pipeline.stats.input_frames
+    assert pipeline.stats.warmup_analysis_frames >= config.warmup_frames
     assert pipeline.stats.burst_analysis_frames > 0
 
 

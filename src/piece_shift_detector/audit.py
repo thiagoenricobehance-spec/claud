@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 import cv2
 import numpy as np
 
+from . import __version__
 from .config import DetectorConfig
 from .detector import DetectionResult, EventRecord
 from .masks import MaskDiagnostics
@@ -30,6 +31,7 @@ FRAME_FIELDS = [
     "vision_quality",
     "vision_reason",
     "confirmation_allowed",
+    "alert_armed",
     "registration_ok",
     "registration_method",
     "registration_error",
@@ -61,6 +63,8 @@ FRAME_FIELDS = [
     "edge_density",
     "laplacian_mean",
     "filamentarity",
+    "seed_change_ratio",
+    "contact_loss_score",
     "part_seed_index",
     "track_id",
     "track_age_frames",
@@ -132,6 +136,7 @@ class AuditWriter:
                 "vision_quality": f"{result.vision_health.quality:.4f}",
                 "vision_reason": result.vision_health.reason,
                 "confirmation_allowed": (result.vision_health.confirmation_allowed),
+                "alert_armed": result.alert_armed,
                 "registration_ok": result.registration.ok,
                 "registration_method": result.registration.method,
                 "registration_error": f"{result.registration.error:.4f}",
@@ -171,6 +176,8 @@ class AuditWriter:
                 "edge_density": f"{metrics.edge_density:.4f}",
                 "laplacian_mean": f"{metrics.laplacian_mean:.4f}",
                 "filamentarity": f"{metrics.filamentarity:.4f}",
+                "seed_change_ratio": f"{metrics.seed_change_ratio:.6f}",
+                "contact_loss_score": f"{metrics.contact_loss_score:.4f}",
                 "part_seed_index": (
                     metrics.part_seed_index
                     if metrics.part_seed_index is not None
@@ -274,13 +281,14 @@ class AuditWriter:
                     image,
                 )
         payload = {
-            "schema_version": 2,
+            "schema_version": 3,
             "frame_index": result.frame_index,
             "time_seconds": result.time_seconds,
             "state": result.state.value,
             "transition": result.transition,
             "health_transition": result.health_transition,
             "analysis_mode": analysis_mode,
+            "alert_armed": result.alert_armed,
             "vision_health": asdict(result.vision_health),
             "safety": asdict(result.safety),
             "registration": {
@@ -323,9 +331,9 @@ class AuditWriter:
         ).hexdigest()
         finished_at = datetime.now(timezone.utc)
         summary = {
-            "schema_version": 2,
+            "schema_version": 3,
             "detector": "piece-shift-detector",
-            "detector_version": "0.3.0",
+            "detector_version": __version__,
             "started_at": self.started_at.isoformat(),
             "finished_at": finished_at.isoformat(),
             "input": self.input_path,

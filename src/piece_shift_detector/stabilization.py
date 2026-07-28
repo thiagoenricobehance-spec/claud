@@ -24,6 +24,26 @@ class RegistrationResult:
     reason: str
 
 
+@dataclass(slots=True, frozen=True)
+class _RegistrationCandidate:
+    matrix: np.ndarray
+    method: str
+    matches: int
+    inlier_ratio: float
+    phase_response: float
+
+
+@dataclass(slots=True, frozen=True)
+class _EvaluatedCandidate:
+    candidate: _RegistrationCandidate
+    ok: bool
+    error: float
+    quality: float
+    projected_area_ratio: float
+    condition_number: float
+    reason: str
+
+
 class BedStabilizer:
     """Align frames into bed coordinates using only the static registration mask."""
 
@@ -45,11 +65,8 @@ class BedStabilizer:
     def align(self, frame: np.ndarray) -> RegistrationResult:
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         keypoints, descriptors = self.orb.detectAndCompute(gray, self.mask)
-        homography: np.ndarray | None = None
+        candidates: list[_RegistrationCandidate] = []
         matches_count = 0
-        inlier_ratio = 0.0
-        phase_response = 0.0
-        method = "orb"
 
         if (
             descriptors is not None
@@ -80,32 +97,103 @@ class BedStabilizer:
                     robust_method,
                     self.config.ransac_reproj_threshold,
                 )
-                if inliers is not None:
-                    inlier_ratio = float(inliers.mean())
+                if homography is not None and inliers is not None:
+                    candidates.append(
+                        _RegistrationCandidate(
+                            matrix=homography,
+                            method="orb_homography",
+                            matches=matches_count,
+                            inlier_ratio=float(inliers.mean()),
+                            phase_response=0.0,
+                        )
+                    )
+                affine, affine_inliers = cv2.estimateAffinePartial2D(
+                    current_points.reshape(-1, 2),
+                    reference_points.reshape(-1, 2),
+                    method=cv2.RANSAC,
+                    ransacReprojThreshold=self.config.ransac_reproj_threshold,
+                    maxIters=3000,
+                    confidence=0.995,
+                    refineIters=10,
+                )
+                if affine is not None and affine_inliers is not None:
+                    affine_h = np.eye(3, dtype=np.float64)
+                    affine_h[:2, :] = affine
+                    candidates.append(
+                        _RegistrationCandidate(
+                            matrix=affine_h,
+                            method="orb_affine",
+                            matches=matches_count,
+                            inlier_ratio=float(affine_inliers.mean()),
+                            phase_response=0.0,
+                        )
+                    )
 
-        if homography is None or inlier_ratio < self.config.min_inlier_ratio:
-            homography, phase_response = self._translation_fallback(gray)
-            method = "phase"
-
+        phase_matrix, phase_response = self._translation_fallback(gray)
+        candidates.append(
+            _RegistrationCandidate(
+                matrix=phase_matrix,
+                method="phase",
+                matches=0,
+                inlier_ratio=0.0,
+                phase_response=phase_response,
+            )
+        )
+        evaluated = [
+            self._evaluate(candidate, gray, frame.shape[:2]) for candidate in candidates
+        ]
+        selected = max(
+            evaluated,
+            key=lambda item: (
+                item.ok,
+                item.quality,
+                -item.error,
+            ),
+        )
+        candidate = selected.candidate
         aligned = cv2.warpPerspective(
             frame,
-            homography,
+            candidate.matrix,
             (frame.shape[1], frame.shape[0]),
             flags=cv2.INTER_LINEAR,
             borderMode=cv2.BORDER_REFLECT,
         )
-        error = _masked_median_error(
-            cv2.cvtColor(aligned, cv2.COLOR_BGR2GRAY),
-            self.reference_gray,
-            self.mask,
+        return RegistrationResult(
+            frame=aligned,
+            homography=candidate.matrix,
+            ok=selected.ok,
+            method=candidate.method,
+            matches=candidate.matches,
+            inlier_ratio=candidate.inlier_ratio,
+            error=selected.error,
+            quality=selected.quality,
+            phase_response=candidate.phase_response,
+            projected_area_ratio=selected.projected_area_ratio,
+            condition_number=selected.condition_number,
+            reason=selected.reason,
         )
+
+    def _evaluate(
+        self,
+        candidate: _RegistrationCandidate,
+        gray: np.ndarray,
+        shape: tuple[int, int],
+    ) -> _EvaluatedCandidate:
+        aligned = cv2.warpPerspective(
+            gray,
+            candidate.matrix,
+            (gray.shape[1], gray.shape[0]),
+            borderMode=cv2.BORDER_REFLECT,
+        )
+        error = _masked_median_error(aligned, self.reference_gray, self.mask)
         geometry_ok, projected_area_ratio, condition_number = self._plausible(
-            homography, frame.shape[:2]
+            candidate.matrix, shape
         )
+        feature_method = candidate.method.startswith("orb_")
         method_ok = (
-            inlier_ratio >= self.config.min_inlier_ratio
-            if method == "orb"
-            else phase_response >= self.config.min_phase_response
+            candidate.inlier_ratio >= self.config.min_inlier_ratio
+            if feature_method
+            else candidate.phase_response >= self.config.min_phase_response
         )
         ok = bool(
             geometry_ok and error <= self.config.max_registration_error and method_ok
@@ -113,14 +201,16 @@ class BedStabilizer:
         error_quality = float(
             np.clip(1.0 - error / max(self.config.max_registration_error, 1.0), 0, 1)
         )
-        if method == "orb":
+        if feature_method:
             evidence_quality = min(
                 1.0,
-                0.55 * inlier_ratio / max(self.config.min_inlier_ratio, 0.01)
-                + 0.45 * matches_count / max(self.config.min_feature_matches * 2, 1),
+                0.55 * candidate.inlier_ratio / max(self.config.min_inlier_ratio, 0.01)
+                + 0.45
+                * candidate.matches
+                / max(self.config.min_feature_matches * 2, 1),
             )
         else:
-            evidence_quality = float(np.clip(phase_response / 0.35, 0, 1))
+            evidence_quality = float(np.clip(candidate.phase_response / 0.35, 0, 1))
         quality = float(
             np.clip(
                 0.48 * error_quality
@@ -141,19 +231,14 @@ class BedStabilizer:
         if not method_ok:
             reasons.append(
                 "insufficient ORB inliers"
-                if method == "orb"
+                if feature_method
                 else "weak phase-correlation response"
             )
-        return RegistrationResult(
-            frame=aligned,
-            homography=homography,
+        return _EvaluatedCandidate(
+            candidate=candidate,
             ok=ok,
-            method=method,
-            matches=matches_count,
-            inlier_ratio=inlier_ratio,
             error=error,
             quality=quality,
-            phase_response=phase_response,
             projected_area_ratio=projected_area_ratio,
             condition_number=condition_number,
             reason="; ".join(reasons) if reasons else "registration healthy",

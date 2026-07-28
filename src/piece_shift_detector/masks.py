@@ -77,8 +77,10 @@ class MaskDiagnostics:
 class MaskSpec:
     """Bed ROI and nuisance exclusions in source-frame coordinates."""
 
+    profile_id: str | None = None
     bed_polygon: list[Point] | None = None
     registration_polygon: list[Point] | None = None
+    registration_polygons: list[list[Point]] = field(default_factory=list)
     ignore_rects: list[Rect] = field(default_factory=list)
     part_seed_polygons: list[list[Point]] = field(default_factory=list)
     metric_calibration: MetricCalibration | None = None
@@ -86,9 +88,19 @@ class MaskSpec:
     @classmethod
     def from_json(cls, path: str | Path) -> MaskSpec:
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        profile_id = raw.get("profile_id")
+        if profile_id is not None and (
+            not isinstance(profile_id, str) or not profile_id.strip()
+        ):
+            raise ValueError("profile_id must be a non-empty string")
         return cls(
+            profile_id=profile_id,
             bed_polygon=_points(raw.get("bed_polygon")),
             registration_polygon=_points(raw.get("registration_polygon")),
+            registration_polygons=[
+                _points(polygon) or []
+                for polygon in raw.get("registration_polygons", [])
+            ],
             ignore_rects=[
                 tuple(map(int, rect)) for rect in raw.get("ignore_rects", [])
             ],
@@ -107,8 +119,12 @@ class MaskSpec:
             return [(round(x * scale), round(y * scale)) for x, y in points]
 
         return MaskSpec(
+            profile_id=self.profile_id,
             bed_polygon=scale_points(self.bed_polygon),
             registration_polygon=scale_points(self.registration_polygon),
+            registration_polygons=[
+                scale_points(polygon) or [] for polygon in self.registration_polygons
+            ],
             ignore_rects=[
                 tuple(round(value * scale) for value in rect)
                 for rect in self.ignore_rects
@@ -151,13 +167,21 @@ class MaskSpec:
             )
         roi[ignore > 0] = 0
 
+        explicit_registration = list(self.registration_polygons)
         if self.registration_polygon:
+            explicit_registration.append(self.registration_polygon)
+        if explicit_registration:
             registration = np.zeros_like(roi)
-            cv2.fillPoly(
-                registration,
-                [np.asarray(self.registration_polygon, np.int32)],
-                255,
-            )
+            for polygon in explicit_registration:
+                if len(polygon) < 3:
+                    raise ValueError(
+                        "registration_polygons entries need at least three points"
+                    )
+                cv2.fillPoly(
+                    registration,
+                    [np.asarray(polygon, np.int32)],
+                    255,
+                )
             registration = cv2.bitwise_and(registration, roi)
         else:
             distance = cv2.distanceTransform((roi > 0).astype(np.uint8), cv2.DIST_L2, 3)
@@ -167,6 +191,12 @@ class MaskSpec:
             ).astype(np.uint8)
 
         registration[ignore > 0] = 0
+        for polygon in self.part_seed_polygons:
+            if len(polygon) < 3:
+                raise ValueError(
+                    "part_seed_polygons entries need at least three points"
+                )
+            cv2.fillPoly(registration, [np.asarray(polygon, np.int32)], 0)
         return roi, registration, ignore
 
     def build_part_seeds(

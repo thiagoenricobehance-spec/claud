@@ -204,3 +204,45 @@ def test_hard_scene_cut_rewarms_without_shift_alert() -> None:
     assert detector.scene_resets >= 1
     assert "pre_alert" not in transitions
     assert "confirmed_shift" not in transitions
+
+
+def test_abrupt_contact_loss_confirms_but_does_not_auto_pause() -> None:
+    config = _config()
+    config.alert_arming_seconds = 0.2
+    config.contact_loss_min_motion_px = 3.0
+    config.contact_loss_min_flow_coherence = 0.30
+    config.contact_loss_min_pair_balance = 0.05
+    config.contact_loss_min_seed_change_ratio = 0.02
+    config.contact_loss_min_score = 0.38
+    config.contact_loss_confirm_hits = 2
+    detector = PieceShiftDetector(
+        config,
+        MaskSpec(
+            bed_polygon=[(8, 8), (311, 8), (311, 231), (8, 231)],
+            part_seed_polygons=[[(120, 87), (197, 87), (197, 153), (120, 153)]],
+        ),
+    )
+    transitions: list[tuple[str, int]] = []
+    safety_states: list[bool] = []
+    onset = 22
+    for index in range(38):
+        shift = 0 if index < onset else 36
+        result = detector.process(
+            _frame(shift_x=shift),
+            index,
+            index / 10,
+            external_suspicion=index >= onset,
+            external_trigger=index == onset,
+        )
+        if result is not None:
+            safety_states.append(result.safety.auto_pause_eligible)
+            if result.transition:
+                transitions.append((result.transition, index))
+    detector.finish(37, 3.7)
+
+    pre = next(frame for name, frame in transitions if name == "pre_alert")
+    confirmed = next(frame for name, frame in transitions if name == "confirmed_shift")
+    assert onset <= pre < confirmed <= onset + 3
+    assert detector.events[0].trigger_type == "contact_loss"
+    assert detector.events[0].status == "confirmed_shift"
+    assert not any(safety_states)

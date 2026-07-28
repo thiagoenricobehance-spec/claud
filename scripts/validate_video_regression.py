@@ -34,7 +34,6 @@ def main(argv: list[str] | None = None) -> int:
     if not video.exists():
         raise SystemExit(f"Video not found: {video}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    roi_path = manifest_path.parent / manifest["roi_file"]
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     output_root = Path(args.output or f"runs/regression-{timestamp}")
     output_root.mkdir(parents=True, exist_ok=True)
@@ -42,19 +41,30 @@ def main(argv: list[str] | None = None) -> int:
     results: list[dict[str, Any]] = []
     for case in manifest["cases"]:
         case_output = output_root / case["name"]
-        exit_code = detector_main(
-            [
-                str(video),
-                "--output",
-                str(case_output),
-                "--start",
-                str(case["start"]),
-                "--end",
-                str(case["end"]),
-                "--roi-file",
-                str(roi_path),
-            ]
+        roi_path = _manifest_resource(
+            manifest_path,
+            case.get("roi_file", manifest.get("roi_file")),
+            required=True,
         )
+        config_path = _manifest_resource(
+            manifest_path,
+            case.get("config_file", manifest.get("config_file")),
+            required=False,
+        )
+        detector_args = [
+            str(video),
+            "--output",
+            str(case_output),
+            "--start",
+            str(case["start"]),
+            "--end",
+            str(case["end"]),
+            "--roi-file",
+            str(roi_path),
+        ]
+        if config_path is not None:
+            detector_args.extend(["--config", str(config_path)])
+        exit_code = detector_main(detector_args)
         summary = json.loads((case_output / "summary.json").read_text(encoding="utf-8"))
         passed, reasons = evaluate_case(summary, case)
         results.append(
@@ -64,13 +74,15 @@ def main(argv: list[str] | None = None) -> int:
                 "exit_code": exit_code,
                 "reasons": reasons,
                 "summary": str(case_output / "summary.json"),
+                "roi_file": str(roi_path),
+                "config_file": str(config_path) if config_path is not None else None,
             }
         )
         status = "PASS" if passed and exit_code == 0 else "FAIL"
         print(f"[{status}] {case['name']}: {'; '.join(reasons)}")
 
     report = {
-        "schema_version": 1,
+        "schema_version": 2,
         "video": str(video),
         "manifest": str(manifest_path),
         "passed": all(result["passed"] for result in results),
@@ -85,6 +97,24 @@ def main(argv: list[str] | None = None) -> int:
     temporary.replace(report_path)
     print(f"Regression report: {report_path}")
     return 0 if report["passed"] else 1
+
+
+def _manifest_resource(
+    manifest_path: Path,
+    value: object,
+    *,
+    required: bool,
+) -> Path | None:
+    if value is None:
+        if required:
+            raise ValueError("Regression case needs an roi_file")
+        return None
+    path = Path(str(value))
+    if not path.is_absolute():
+        path = manifest_path.parent / path
+    if not path.exists():
+        raise FileNotFoundError(f"Regression resource not found: {path}")
+    return path
 
 
 def evaluate_case(

@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "roi_file": "videoteste.roi.json",
   "cases": [
     {
@@ -9,7 +9,7 @@
       "expected_event_count": 1,
       "expected_confirmed_count": 1,
       "expected_pre_alert_time": 32.916667,
-      "expected_confirmed_time": 33.033333,
+      "expected_confirmed_time": 32.95,
       "time_tolerance_seconds": 0.05
     },
     {
@@ -48,6 +48,39 @@
       "expected_confirmed_count": 1,
       "expected_pre_alert_time": 101.966667,
       "expected_confirmed_time": 102.016667,
+      "time_tolerance_seconds": 0.02
+    },
+    {
+      "name": "white_disc_contact_loss",
+      "start": 163.55,
+      "end": 168.0,
+      "roi_file": "videoteste.white-disc.roi.json",
+      "expected_event_count": 1,
+      "expected_confirmed_count": 1,
+      "expected_pre_alert_time": 166.516667,
+      "expected_confirmed_time": 166.55,
+      "time_tolerance_seconds": 0.02
+    },
+    {
+      "name": "red_light_contact_loss",
+      "start": 173.5,
+      "end": 180.2,
+      "roi_file": "videoteste.red-light.roi.json",
+      "expected_event_count": 1,
+      "expected_confirmed_count": 1,
+      "expected_pre_alert_time": 178.3,
+      "expected_confirmed_time": 178.333333,
+      "time_tolerance_seconds": 0.02
+    },
+    {
+      "name": "silver_part_contact_loss",
+      "start": 214.0,
+      "end": 218.0,
+      "roi_file": "videoteste.silver-part.roi.json",
+      "expected_event_count": 1,
+      "expected_confirmed_count": 1,
+      "expected_pre_alert_time": 216.266667,
+      "expected_confirmed_time": 216.3,
       "time_tolerance_seconds": 0.02
     }
   ]

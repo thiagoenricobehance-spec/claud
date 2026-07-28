@@ -20,6 +20,7 @@ class DetectorConfig:
     reference_diagonal_px: float = 800.0
     warmup_frames: int = 24
     warmup_recent_frames: int = 3
+    alert_arming_seconds: float = 0.75
     baseline_alpha: float = 0.006
     trusted_baseline_alpha: float = 0.65
     growth_baseline_alpha: float = 0.12
@@ -91,6 +92,13 @@ class DetectorConfig:
     persistent_confirm_score: float = 0.54
     mass_instability_pre_px: float = 8.0
     mass_instability_pre_score: float = 0.22
+    contact_loss_min_motion_px: float = 6.0
+    contact_loss_min_flow_coherence: float = 0.70
+    contact_loss_min_pair_balance: float = 0.15
+    contact_loss_min_seed_change_ratio: float = 0.035
+    contact_loss_min_score: float = 0.55
+    contact_loss_confirm_hits: int = 2
+    contact_loss_confirm_seconds: float = 0.03
     sparse_max_corners: int = 220
     sparse_fb_error: float = 1.75
     dense_flow_scale: float = 0.50
@@ -120,6 +128,7 @@ class DetectorConfig:
     gate_enabled: bool = True
     gate_max_width: int = 384
     input_fps_cap: float = 60.0
+    warmup_fps: float = 24.0
     analysis_fps: float = 8.0
     burst_fps: float = 60.0
     gate_min_diff_threshold: float = 9.0
@@ -176,14 +185,17 @@ class DetectorConfig:
             "orb_features": self.orb_features,
             "min_feature_matches": self.min_feature_matches,
             "max_registration_error": self.max_registration_error,
+            "contact_loss_min_motion_px": self.contact_loss_min_motion_px,
             "morphology_kernel": self.morphology_kernel,
             "min_changed_area_px": self.min_changed_area_px,
             "pre_window": self.pre_window,
             "pre_hits": self.pre_hits,
             "confirm_window": self.confirm_window,
             "confirm_hits": self.confirm_hits,
+            "contact_loss_confirm_hits": self.contact_loss_confirm_hits,
             "clear_frames": self.clear_frames,
             "cooldown_frames": self.cooldown_frames,
+            "warmup_fps": self.warmup_fps,
             "analysis_fps": self.analysis_fps,
             "burst_fps": self.burst_fps,
             "gate_max_width": self.gate_max_width,
@@ -217,6 +229,12 @@ class DetectorConfig:
             "dense_flow_scale": self.dense_flow_scale,
             "mass_instability_pre_score": self.mass_instability_pre_score,
             "max_filamentarity": self.max_filamentarity,
+            "contact_loss_min_flow_coherence": (self.contact_loss_min_flow_coherence),
+            "contact_loss_min_pair_balance": self.contact_loss_min_pair_balance,
+            "contact_loss_min_seed_change_ratio": (
+                self.contact_loss_min_seed_change_ratio
+            ),
+            "contact_loss_min_score": self.contact_loss_min_score,
         }
         invalid = [
             name for name, value in probabilities.items() if not 0.0 < value <= 1.0
@@ -228,10 +246,16 @@ class DetectorConfig:
 
         if self.warmup_recent_frames > self.warmup_frames:
             raise ValueError("warmup_recent_frames cannot exceed warmup_frames")
+        if self.alert_arming_seconds < 0:
+            raise ValueError("alert_arming_seconds cannot be negative")
+        if self.contact_loss_confirm_seconds < 0:
+            raise ValueError("contact_loss_confirm_seconds cannot be negative")
         if self.pre_hits > self.pre_window:
             raise ValueError("pre_hits cannot exceed pre_window")
         if self.confirm_hits > self.confirm_window:
             raise ValueError("confirm_hits cannot exceed confirm_window")
+        if self.contact_loss_confirm_hits > self.confirm_window:
+            raise ValueError("contact_loss_confirm_hits cannot exceed confirm_window")
         if self.confirmed_score <= self.pre_alert_score:
             raise ValueError("confirmed_score must be greater than pre_alert_score")
         if self.min_confirm_anchor_shift_px <= self.min_pre_anchor_shift_px:
@@ -240,6 +264,8 @@ class DetectorConfig:
             )
         if self.burst_fps < self.analysis_fps:
             raise ValueError("burst_fps must be greater than or equal to analysis_fps")
+        if not self.analysis_fps <= self.warmup_fps <= self.burst_fps:
+            raise ValueError("warmup_fps must be between analysis_fps and burst_fps")
         if self.min_roi_area_ratio >= self.max_roi_area_ratio:
             raise ValueError("min_roi_area_ratio must be below max_roi_area_ratio")
         if self.min_changed_area_ratio >= self.max_changed_area_ratio:

@@ -3,6 +3,8 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 
+import pytest
+
 SCRIPT = Path(__file__).parents[1] / "scripts" / "validate_video_regression.py"
 SPEC = importlib.util.spec_from_file_location("video_regression", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None
@@ -45,3 +47,29 @@ def test_regression_case_evaluator_rejects_false_alert() -> None:
     passed, reasons = MODULE.evaluate_case(summary, case)
     assert not passed
     assert any("expected=0" in reason for reason in reasons)
+
+
+def test_case_specific_roi_overrides_manifest_default(tmp_path: Path) -> None:
+    manifest_path = tmp_path / "manifest.json"
+    default_roi = tmp_path / "default.json"
+    case_roi = tmp_path / "case.json"
+    default_roi.write_text("{}", encoding="utf-8")
+    case_roi.write_text("{}", encoding="utf-8")
+
+    resolved = MODULE._manifest_resource(
+        manifest_path,
+        "case.json",
+        required=True,
+    )
+
+    assert resolved == case_roi
+    assert resolved != default_roi
+
+
+def test_missing_regression_resource_fails_closed(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError, match="Regression resource"):
+        MODULE._manifest_resource(
+            tmp_path / "manifest.json",
+            "missing.json",
+            required=True,
+        )

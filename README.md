@@ -1,4 +1,4 @@
-# Piece Shift Detector v3
+# Piece Shift Detector v4
 
 Detector temporal auditável para identificar quando uma peça impressa se solta
 ou se desloca fisicamente sobre a mesa. A decisão é feita por visão clássica:
@@ -17,22 +17,20 @@ expõe:
 
 ## Resultado no vídeo real fornecido
 
-Execução contínua desde 96 s, incluindo crescimento, timelapse, reflexos,
-movimento do conjunto e o deslocamento real:
+A regressão v4 usa cinco deslocamentos positivos e quatro janelas negativas.
+Cada janela começa antes do evento e adquire seu próprio baseline:
 
-| Estado | Frame | Tempo | Latência desde o primeiro sinal |
+| Caso | `pre_alert` | `confirmed_shift` | Latência |
 |---|---:|---:|---:|
-| `pre_alert` | 6118 | 101,966667 s | 0 ms |
-| `confirmed_shift` | 6121 | 102,016667 s | 50 ms |
+| Torre/colapso | 32,916667 s | 32,950000 s | 33 ms |
+| Peça azul | 101,966667 s | 102,016667 s | 50 ms |
+| Disco branco | 166,516667 s | 166,550000 s | 33 ms |
+| Peça sob luz vermelha | 178,300000 s | 178,333333 s | 33 ms |
+| Peça prata | 216,266667 s | 216,300000 s | 33 ms |
 
-Não houve `pre_alert` nem `confirmed_shift` antes do evento real nesse trecho.
-O gate observou 382 frames e a análise pesada processou 76, redução de 80,1%.
-O vídeo de 123 MB não faz parte do repositório público.
-
-O `pre_alert` no primeiro frame é deliberadamente classificado como
-instabilidade de massa: naquele instante o par ocupado/desocupado é forte, mas
-a âncora inferior ainda não tem fluxo confiável. A confirmação só ocorre após
-movimento coerente da trilha e persistência da massa deslocada.
+Spaghetti sem deslocamento rígido, duas janelas normais e um corte de cena
+terminaram sem evento. A luz vermelha não exigiu um threshold global mais
+baixo. O vídeo de teste permanece fora do repositório.
 
 ## Arquitetura
 
@@ -51,10 +49,15 @@ evento.
 
 ### 2. Registro no plano da mesa
 
-O frame pesado é alinhado por ORB + homografia robusta. Phase correlation é o
-fallback. A homografia é rejeitada por erro, área projetada, condição numérica
-e deslocamento de cantos. A qualidade do registro alimenta uma máquina de
-saúde independente:
+O frame pesado avalia três candidatos de registro: ORB + homografia, ORB +
+afim parcial e phase correlation. O melhor candidato válido é escolhido por
+qualidade e erro, não por uma ordem fixa. Transformações são rejeitadas por
+erro, área projetada, condição numérica e deslocamento de cantos.
+
+Uma câmera pode definir vários `registration_polygons`, usando manchas
+texturizadas estáticas em lados diferentes da mesa. As sementes das peças são
+sempre removidas dessas regiões para o próprio deslocamento não mover a
+referência. A qualidade alimenta uma máquina de saúde independente:
 
 - `warming_up`;
 - `healthy`;
@@ -104,7 +107,29 @@ contato na mesa.
 Sem semente, o detector usa a massa de mudança expandida e mantém os mesmos
 filtros, com menos informação geométrica.
 
-### 6. Tempo real, não “número mágico de frames”
+### 6. Rota de perda abrupta de contato
+
+Um salto grande pode fazer Lucas–Kanade perder a peça: ela sai da semente antes
+que exista um vetor confiável. O v4 trata esse caso separadamente usando:
+
+- movimento denso forte entre frames;
+- mudança do footprint original da semente;
+- coerência do fluxo e massa ocupada/desocupada no instante inicial;
+- mesma trilha e footprint persistentemente alterado após o salto;
+- duração mínima e número mínimo de votos.
+
+O evento recebe `trigger_type: "contact_loss"`. Essa rota pode confirmar o
+alerta, mas não satisfaz sozinha `auto_pause_eligible`: uma pausa automática
+continua exigindo score e deslocamento de âncora fortes.
+
+### 7. Aquisição e rearme
+
+O baseline usa uma cadência própria de 24 FPS durante aquisição/reaquisição.
+Depois que a visão fica saudável, existe uma janela de rearme de 0,75 s.
+Mudança de cena, gap de stream ou perda de registro limpa votos curtos e
+desarma o alerta. Isso elimina eventos produzidos pela própria inicialização.
+
+### 8. Tempo real, não “número mágico de frames”
 
 As janelas têm limite por contagem e por segundos. Assim, a política conserva o
 significado ao alternar entre 8, 30 e 60 FPS.
@@ -115,13 +140,15 @@ significado ao alternar entre 8, 30 e 60 FPS.
 |---|---|
 | Bico/eixo | gate não confirma; massa pareada, forma, trilha e persistência |
 | Mesa/câmera | homografia/phase, mesa local e residual peça − mesa |
-| Luz/reflexo | normalização LAB, limiar por MAD e votação temporal |
+| Luz/reflexo | normalização fotométrica, limiar por MAD, forma e votação temporal |
 | Texto/overlay | `ignore_rects` e ROI validada |
 | Crescimento normal | referência recente e âncora inferior fixa |
 | Spaghetti/stringing | solidez, extent, filamentarity, massa pareada e trilha |
 | Corte de cena | saúde degradada e reaquecimento da referência |
 | Falha de optical flow | residual zerado; nunca subtrai “mesa” de uma peça não rastreada |
+| Salto além da semente | rota `contact_loss` com footprint persistente; pausa automática bloqueada |
 | Gap de stream | fluxo curto descartado e reancorado |
+| Aquisição/recovery | análise a 24 FPS e rearme temporal fail-closed |
 
 ## Instalação
 
@@ -145,6 +172,7 @@ pip install -e .
 piece-shift-detector video.mp4 \
   --output runs/video-01 \
   --roi-file config/roi.example.json \
+  --warmup-fps 24 \
   --analysis-fps 8 \
   --burst-fps 60 \
   --debug-video \
@@ -155,13 +183,13 @@ Reprodução do vídeo fornecido:
 
 ```bash
 piece-shift-detector videoteste.mp4 \
-  --output runs/videoteste-v3 \
+  --output runs/videoteste-v4 \
   --start 96 --end 102.35 \
   --roi-file config/videoteste.roi.json \
   --json-lines
 ```
 
-`--sample-fps` continua disponível para compatibilidade. Ele fixa as duas
+`--sample-fps` continua disponível para compatibilidade. Ele fixa as três
 cadências pesadas; o gate ainda observa os frames de entrada.
 
 Em stream contínuo:
@@ -193,8 +221,12 @@ As coordenadas do arquivo são medidas no frame original:
 
 ```json
 {
+  "profile_id": "printer-01-camera-main",
   "bed_polygon": [[90, 110], [1190, 105], [1240, 670], [55, 680]],
-  "registration_polygon": null,
+  "registration_polygons": [
+    [[100, 120], [380, 118], [390, 245], [105, 250]],
+    [[900, 125], [1180, 120], [1200, 255], [910, 250]]
+  ],
   "ignore_rects": [[0, 0, 1280, 75], [0, 650, 1280, 70]],
   "part_seed_polygons": [
     [[490, 330], [690, 330], [690, 540], [490, 540]]
@@ -207,8 +239,8 @@ As coordenadas do arquivo são medidas no frame original:
 ```
 
 - `bed_polygon`: plano útil da mesa;
-- `registration_polygon`: região rígida e texturizada; quando `null`, usa uma
-  faixa interna da mesa;
+- `registration_polygons`: uma ou mais regiões rígidas/texturizadas; quando
+  omitido, usa uma faixa interna da mesa;
 - `ignore_rects`: textos, timestamps, logotipos e barras;
 - `part_seed_polygons`: parte inferior das peças estáveis;
 - `metric_calibration`: quatro ou mais correspondências imagem ↔ mesa.
@@ -259,6 +291,10 @@ escalados automaticamente:
 | `min_confirm_anchor_shift_px` | 3,8 | residual mínimo de confirmação |
 | `strong_pre_raw_anchor_px` | 15,0 | salto bruto para pré-alerta imediato |
 | `mass_instability_pre_px` | 8,0 | massa deslocada para início sem âncora |
+| `contact_loss_min_motion_px` | 6,0 | salto denso mínimo da rota de perda de contato |
+| `contact_loss_min_score` | 0,55 | score mínimo do início abrupto |
+| `contact_loss_confirm_hits` | 2 | footprints persistentes após o primeiro sinal |
+| `contact_loss_confirm_seconds` | 0,03 | duração mínima antes da confirmação |
 | `strong_confirm_residual_px` | 12,0 | confirmação imediata muito forte |
 | `pre_alert_score` | 0,48 | score de possível instabilidade |
 | `confirmed_score` | 0,70 | score de deslocamento confirmado |
@@ -296,10 +332,11 @@ Cada transição salva:
 - contexto anterior em imagens;
 - métricas completas em JSON.
 
-`frame_metrics.csv` inclui saúde, qualidade de registro, gate, modo
-normal/burst, trilha, deslocamento px/mm, massa, score e bloqueios de pausa.
-`summary.json` usa schema 2, registra hash da configuração, desempenho, resets,
-eventos e disponibilidade visual. JSONs são substituídos atomicamente.
+`frame_metrics.csv` inclui saúde, rearme, qualidade de registro, gate, modo
+warmup/normal/burst, trilha, footprint, score de perda de contato, deslocamento
+px/mm, massa e bloqueios de pausa. `summary.json` usa schema 3, registra perfil
+de máscara, hash da configuração, desempenho, resets, eventos e disponibilidade
+visual. JSONs são substituídos atomicamente.
 
 ## Política de integração
 
@@ -329,6 +366,10 @@ Os testes cobrem:
 - jitter, luz e bico transitório;
 - crescimento vertical com contato fixo;
 - corte de cena;
+- salto abrupto para fora da semente;
+- confirmação sem autorização automática de pausa;
+- múltiplas regiões de registro;
+- rearme após baseline;
 - trilhas de massas distintas;
 - ROI sem textura em fail-closed;
 - escala por resolução;
@@ -337,14 +378,14 @@ Os testes cobrem:
 
 O GitHub Actions executa lint e testes em Python 3.10, 3.11 e 3.12.
 
-Com o vídeo local, a matriz real reproduz dois deslocamentos e quatro janelas
-negativas, incluindo spaghetti e corte de cena:
+Com o vídeo local, a matriz real reproduz cinco deslocamentos e quatro janelas
+negativas, incluindo luz vermelha, spaghetti e corte de cena:
 
 ```bash
 python scripts/validate_video_regression.py videoteste.mp4
 ```
 
-As expectativas versionadas ficam em
+Cada caso pode selecionar seu próprio perfil de ROI em
 `config/videoteste.regression.json`; o binário do vídeo permanece fora do
 repositório.
 

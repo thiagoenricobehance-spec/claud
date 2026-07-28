@@ -45,6 +45,8 @@ class CandidateMetrics:
     edge_density: float = 0.0
     laplacian_mean: float = 0.0
     filamentarity: float = 0.0
+    seed_change_ratio: float = 0.0
+    contact_loss_score: float = 0.0
     track_id: int = 0
     track_age_frames: int = 0
     track_continuity: float = 0.0
@@ -68,6 +70,7 @@ class FrameEvidence:
 class EventRecord:
     event_id: int
     track_id: int
+    trigger_type: str
     pre_alert_frame: int
     pre_alert_time: float
     first_evidence_frame: int
@@ -102,6 +105,7 @@ class DetectionResult:
     health_transition: str | None
     registration: RegistrationResult
     vision_health: VisionHealth
+    alert_armed: bool
     metrics: CandidateMetrics
     safety: SafetyDecision
     current: np.ndarray
@@ -161,6 +165,7 @@ class PieceShiftDetector:
         self._tracker = TemporalObjectTracker(self.config)
         self._last_time_seconds: float | None = None
         self._working_shape: tuple[int, int] | None = None
+        self._alert_armed_at = float("inf")
 
     @property
     def events(self) -> list[EventRecord]:
@@ -190,6 +195,15 @@ class PieceShiftDetector:
     def registration_mask(self) -> np.ndarray | None:
         return (
             None if self._registration_mask is None else self._registration_mask.copy()
+        )
+
+    @property
+    def alert_armed(self) -> bool:
+        return bool(
+            self.ready
+            and self._last_time_seconds is not None
+            and self._last_time_seconds >= self._alert_armed_at
+            and self._health.confirmation_allowed
         )
 
     def process(
@@ -232,6 +246,11 @@ class PieceShiftDetector:
         self._health, health_transition = self._health_monitor.update(
             registration, baseline_ready=self.ready
         )
+        if self.ready and not self._health.confirmation_allowed:
+            self._alert_armed_at = max(
+                self._alert_armed_at,
+                time_seconds + self.config.alert_arming_seconds,
+            )
 
         if not self.ready:
             self._warmup.append(current)
@@ -250,6 +269,7 @@ class PieceShiftDetector:
                 )
                 self._health = self._health_monitor.reset()
                 self.state = DetectorState.STABLE
+                self._alert_armed_at = time_seconds + self.config.alert_arming_seconds
             return None
 
         assert self._baseline_float is not None
@@ -265,6 +285,7 @@ class PieceShiftDetector:
             self._history.clear()
             self._tracker.reset()
             self._pause_evidence_count = 0
+            self._alert_armed_at = time_seconds + self.config.alert_arming_seconds
             return None
 
         normalized_current = _photometric_align(
@@ -338,6 +359,7 @@ class PieceShiftDetector:
             event_for_result,
             registration,
             self._health,
+            self.alert_armed,
             safety,
             frame_index,
             time_seconds,
@@ -350,6 +372,7 @@ class PieceShiftDetector:
             health_transition=health_transition,
             registration=registration,
             vision_health=self._health,
+            alert_armed=self.alert_armed,
             metrics=metrics,
             safety=safety,
             current=current,
@@ -415,6 +438,7 @@ class PieceShiftDetector:
         self._scene_resets += 1
         self._tracker.reset()
         self._health = self._health_monitor.reset()
+        self._alert_armed_at = float("inf")
         self.state = DetectorState.WARMUP
         assert self._registration_mask is not None
         self._stabilizer = BedStabilizer(frame, self._registration_mask, self.config)
@@ -520,6 +544,13 @@ class PieceShiftDetector:
             component = np.zeros_like(diff_mask)
             cv2.drawContours(component, [contour], -1, 255, -1)
             support, part_seed_index = self._candidate_support(component)
+            seed_change_ratio = 0.0
+            if part_seed_index is not None:
+                seed = self._part_seed_masks[part_seed_index]
+                seed_area = max(1, int(np.count_nonzero(seed)))
+                seed_change_ratio = float(
+                    np.count_nonzero(cv2.bitwise_and(diff_mask, seed)) / seed_area
+                )
             support_contours, _ = cv2.findContours(
                 support, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
             )
@@ -649,6 +680,9 @@ class PieceShiftDetector:
             previous_motion_px = self.config.px(
                 self.config.min_previous_motion_px, shape
             )
+            contact_loss_motion_px = self.config.px(
+                self.config.contact_loss_min_motion_px, shape
+            )
 
             area_score = _clamp(area / max(1.0, min_area * 4.0))
             displacement_score = _ramp(
@@ -669,6 +703,37 @@ class PieceShiftDetector:
             coherence_score = _ramp(coherence, self.config.min_flow_coherence, 0.92)
             pair_score = _ramp(pair_balance, self.config.min_pair_balance, 0.82)
             object_score = 0.55 * _clamp(solidity) + 0.45 * _clamp(extent / 0.65)
+            contact_loss_score = (
+                0.28
+                * _ramp(
+                    seed_change_ratio,
+                    self.config.contact_loss_min_seed_change_ratio,
+                    max(
+                        self.config.contact_loss_min_seed_change_ratio * 6.0,
+                        0.22,
+                    ),
+                )
+                + 0.32
+                * _ramp(
+                    previous_motion,
+                    contact_loss_motion_px,
+                    contact_loss_motion_px * 2.5,
+                )
+                + 0.22
+                * _ramp(
+                    coherence,
+                    self.config.contact_loss_min_flow_coherence,
+                    0.98,
+                )
+                + 0.18
+                * _ramp(
+                    pair_balance,
+                    self.config.contact_loss_min_pair_balance,
+                    0.82,
+                )
+                if part_seed_index is not None
+                else 0.0
+            )
             score = (
                 0.32 * displacement_score
                 + 0.08 * mass_displacement_score
@@ -690,6 +755,10 @@ class PieceShiftDetector:
                 gates.append("motion not coherent")
             if previous_motion < previous_motion_px and displacement < confirm_mass_px:
                 gates.append("no immediate or accumulated motion")
+            if local_bed_motion > self.config.px(
+                self.config.max_local_bed_motion_px, shape
+            ):
+                gates.append("local bed motion is unstable")
             if filamentarity > self.config.max_filamentarity:
                 gates.append("filamentary/deformable texture")
             if gates:
@@ -703,6 +772,8 @@ class PieceShiftDetector:
                 f"paired-change balance {pair_balance:.2f}",
                 f"anchor coherence {anchor_coherence:.2f}",
                 f"filamentarity {filamentarity:.2f}",
+                f"seed change {seed_change_ratio:.3f}",
+                f"contact-loss score {contact_loss_score:.2f}",
             ]
             if gates:
                 reasons.append("gated: " + "; ".join(gates))
@@ -733,6 +804,8 @@ class PieceShiftDetector:
                 edge_density=edge_density,
                 laplacian_mean=laplacian_mean,
                 filamentarity=filamentarity,
+                seed_change_ratio=seed_change_ratio,
+                contact_loss_score=float(_clamp(contact_loss_score)),
                 centroid_x=support_x + support_width / 2.0,
                 centroid_y=support_y + support_height / 2.0,
                 part_seed_index=part_seed_index,
@@ -853,6 +926,16 @@ class PieceShiftDetector:
             self.config.persistent_confirm_anchor_px, shape
         )
         mass_instability_px = self.config.px(self.config.mass_instability_pre_px, shape)
+        contact_loss_motion_px = self.config.px(
+            self.config.contact_loss_min_motion_px, shape
+        )
+        local_bed_motion_limit = self.config.px(
+            self.config.max_local_bed_motion_px, shape
+        )
+        alert_armed = bool(
+            time_seconds >= self._alert_armed_at and health.confirmation_allowed
+        )
+        local_bed_stable = bool(metrics.local_bed_motion_px <= local_bed_motion_limit)
         evidence = FrameEvidence(
             frame_index=frame_index,
             time_seconds=time_seconds,
@@ -877,8 +960,10 @@ class PieceShiftDetector:
             not self._part_seed_masks or metrics.part_seed_index is not None
         )
         normal_pre_hit = bool(
-            registration_allowed
+            alert_armed
+            and registration_allowed
             and seed_constraint_ok
+            and local_bed_stable
             and metrics.score >= self.config.pre_alert_score
             and metrics.displacement_px >= pre_anchor_px
             and metrics.anchor_coherence >= self.config.min_anchor_coherence
@@ -891,9 +976,10 @@ class PieceShiftDetector:
             _, _, bbox_width, bbox_height = metrics.bbox
             bbox_height_ratio = bbox_height / max(1, bbox_width)
         strong_pre_hit = bool(
-            external_suspicion is True
-            and health.status != VisionStatus.LOST
+            alert_armed
+            and external_suspicion is True
             and seed_constraint_ok
+            and local_bed_stable
             and metrics.score >= self.config.pre_alert_score
             and metrics.displacement_px >= strong_pre_residual_px
             and metrics.raw_anchor_motion_px >= strong_pre_raw_px
@@ -905,8 +991,8 @@ class PieceShiftDetector:
             and bbox_height_ratio >= self.config.strong_pre_min_bbox_height_ratio
         )
         mass_instability_pre_hit = bool(
-            external_trigger
-            and health.status != VisionStatus.LOST
+            alert_armed
+            and external_trigger
             and seed_constraint_ok
             and metrics.score >= self.config.mass_instability_pre_score
             and metrics.mass_displacement_px >= mass_instability_px
@@ -916,7 +1002,26 @@ class PieceShiftDetector:
             and metrics.track_continuity >= 0.55
             and metrics.area_px > 0
         )
-        pre_hit = normal_pre_hit or strong_pre_hit or mass_instability_pre_hit
+        contact_loss_pre_hit = bool(
+            alert_armed
+            and external_trigger
+            and metrics.part_seed_index is not None
+            and metrics.contact_loss_score >= self.config.contact_loss_min_score
+            and metrics.previous_motion_px >= contact_loss_motion_px
+            and metrics.flow_coherence >= self.config.contact_loss_min_flow_coherence
+            and metrics.pair_balance >= self.config.contact_loss_min_pair_balance
+            and metrics.seed_change_ratio
+            >= self.config.contact_loss_min_seed_change_ratio
+            and metrics.filamentarity <= self.config.max_filamentarity
+            and metrics.track_id > 0
+            and metrics.track_continuity >= 0.55
+        )
+        pre_hit = bool(
+            normal_pre_hit
+            or strong_pre_hit
+            or mass_instability_pre_hit
+            or contact_loss_pre_hit
+        )
         same_event_track = bool(
             self._active_event is None
             or metrics.track_id == self._active_event.track_id
@@ -925,6 +1030,7 @@ class PieceShiftDetector:
             health.confirmation_allowed
             and same_event_track
             and seed_constraint_ok
+            and local_bed_stable
             and metrics.score >= self.config.confirmed_score
             and metrics.displacement_px >= confirm_anchor_px
             and metrics.anchor_coherence >= self.config.min_anchor_coherence
@@ -955,7 +1061,22 @@ class PieceShiftDetector:
             and metrics.track_continuity >= 0.55
             and metrics.area_px > 0
         )
-        confirm_hit = normal_confirm_hit or persistent_shift_hit
+        contact_loss_persistent_hit = bool(
+            health.confirmation_allowed
+            and same_event_track
+            and self.state == DetectorState.PRE_ALERT
+            and self._active_event is not None
+            and self._active_event.trigger_type == "contact_loss"
+            and metrics.part_seed_index is not None
+            and metrics.seed_change_ratio
+            >= self.config.contact_loss_min_seed_change_ratio
+            and metrics.filamentarity <= self.config.max_filamentarity
+            and metrics.track_continuity >= 0.55
+            and metrics.area_px > 0
+        )
+        confirm_hit = bool(
+            normal_confirm_hit or persistent_shift_hit or contact_loss_persistent_hit
+        )
 
         if self.state == DetectorState.COOLDOWN:
             self._cooldown_count += 1
@@ -964,7 +1085,7 @@ class PieceShiftDetector:
                 if self._cooldown_started_at is not None
                 else 0.0
             )
-            if strong_pre_hit:
+            if strong_pre_hit or contact_loss_pre_hit:
                 # A high-energy physical jump must not be hidden by cooldown
                 # from an earlier weak/pre-alert-only event.
                 self.state = DetectorState.STABLE
@@ -990,6 +1111,7 @@ class PieceShiftDetector:
             if item.score >= self.config.pre_alert_score
             and item.displacement_px >= pre_anchor_px
             and item.metrics.anchor_coherence >= self.config.min_anchor_coherence
+            and item.metrics.local_bed_motion_px <= local_bed_motion_limit
             and item.metrics.filamentarity <= self.config.max_filamentarity
             and (not self._part_seed_masks or item.metrics.part_seed_index is not None)
             and item.metrics.track_id == metrics.track_id
@@ -1036,7 +1158,22 @@ class PieceShiftDetector:
                 and time_seconds - item.time_seconds
                 <= self.config.confirm_window_seconds
             )
-            if anchor_confirm or displaced_state:
+            contact_loss_state = bool(
+                self.state == DetectorState.PRE_ALERT
+                and self._active_event is not None
+                and self._active_event.trigger_type == "contact_loss"
+                and after_pre_alert
+                and same_track
+                and item.metrics.part_seed_index is not None
+                and item.metrics.seed_change_ratio
+                >= self.config.contact_loss_min_seed_change_ratio
+                and item.metrics.filamentarity <= self.config.max_filamentarity
+                and item.metrics.track_continuity >= 0.55
+                and item.metrics.area_px > 0
+                and time_seconds - item.time_seconds
+                <= self.config.confirm_window_seconds
+            )
+            if anchor_confirm or displaced_state or contact_loss_state:
                 confirm_evidence.append(item)
 
         transition: str | None = None
@@ -1047,22 +1184,35 @@ class PieceShiftDetector:
             and (
                 strong_pre_hit
                 or mass_instability_pre_hit
+                or contact_loss_pre_hit
                 or len(pre_evidence) >= self.config.pre_hits
             )
         ):
             first = (
                 evidence
-                if strong_pre_hit or mass_instability_pre_hit
+                if strong_pre_hit or mass_instability_pre_hit or contact_loss_pre_hit
                 else pre_evidence[0]
             )
-            event_reason = (
-                "possible mass instability before contact motion; " + metrics.reason
-                if mass_instability_pre_hit
-                else metrics.reason
+            if contact_loss_pre_hit:
+                trigger_type = "contact_loss"
+                event_reason = "possible abrupt loss of bed contact; " + metrics.reason
+            elif mass_instability_pre_hit:
+                trigger_type = "mass_instability"
+                event_reason = (
+                    "possible mass instability before contact motion; " + metrics.reason
+                )
+            else:
+                trigger_type = "coherent_translation"
+                event_reason = metrics.reason
+            route_score = (
+                max(metrics.score, metrics.contact_loss_score)
+                if trigger_type == "contact_loss"
+                else metrics.score
             )
             self._active_event = EventRecord(
                 event_id=len(self._events) + 1,
                 track_id=metrics.track_id,
+                trigger_type=trigger_type,
                 pre_alert_frame=frame_index,
                 pre_alert_time=time_seconds,
                 first_evidence_frame=first.frame_index,
@@ -1071,7 +1221,7 @@ class PieceShiftDetector:
                 max_area_px=metrics.area_px,
                 max_displacement_px=metrics.displacement_px,
                 max_displacement_mm=metrics.displacement_mm,
-                max_score=metrics.score,
+                max_score=route_score,
                 reason=event_reason,
             )
             self.state = DetectorState.PRE_ALERT
@@ -1090,8 +1240,13 @@ class PieceShiftDetector:
                     event.max_displacement_mm or 0.0,
                     metrics.displacement_mm,
                 )
-            if metrics.score > event.max_score:
-                event.max_score = metrics.score
+            route_score = (
+                max(metrics.score, metrics.contact_loss_score)
+                if event.trigger_type == "contact_loss"
+                else metrics.score
+            )
+            if route_score > event.max_score:
+                event.max_score = route_score
                 event.reason = metrics.reason
             event.duration_seconds = max(0.0, time_seconds - event.pre_alert_time)
 
@@ -1100,7 +1255,22 @@ class PieceShiftDetector:
             and not entered_pre_alert
             and (
                 strong_confirm_hit
-                or (confirm_hit and len(confirm_evidence) >= self.config.confirm_hits)
+                or (
+                    confirm_hit
+                    and (
+                        self._active_event is None
+                        or self._active_event.trigger_type != "contact_loss"
+                        or time_seconds - self._active_event.pre_alert_time
+                        >= self.config.contact_loss_confirm_seconds
+                    )
+                    and len(confirm_evidence)
+                    >= (
+                        self.config.contact_loss_confirm_hits
+                        if self._active_event is not None
+                        and self._active_event.trigger_type == "contact_loss"
+                        else self.config.confirm_hits
+                    )
+                )
             )
         ):
             first_confirm = evidence if strong_confirm_hit else confirm_evidence[0]
@@ -1109,7 +1279,12 @@ class PieceShiftDetector:
             self._active_event.confirmed_time = time_seconds
             self._active_event.first_confirm_evidence_frame = first_confirm.frame_index
             self._active_event.first_confirm_evidence_time = first_confirm.time_seconds
-            self._active_event.confirmed_reason = first_confirm.metrics.reason
+            self._active_event.confirmed_reason = (
+                "persistent loss of the original bed contact; "
+                + first_confirm.metrics.reason
+                if self._active_event.trigger_type == "contact_loss"
+                else first_confirm.metrics.reason
+            )
             self._active_event.status = "confirmed_shift"
             self.state = DetectorState.CONFIRMED_SHIFT
             transition = "confirmed_shift"
@@ -1534,6 +1709,7 @@ def _final_overlay(
     event: EventRecord | None,
     registration: RegistrationResult,
     health: VisionHealth,
+    alert_armed: bool,
     safety: SafetyDecision,
     frame_index: int,
     time_seconds: float,
@@ -1582,7 +1758,7 @@ def _final_overlay(
             else event.first_evidence_frame
         )
         lines.append(
-            f"event max_score={event.max_score:.2f} "
+            f"event route={event.trigger_type} max_score={event.max_score:.2f} "
             f"max_shift={event.max_displacement_px:.2f}px "
             f"evidence_frame={evidence_frame}"
         )
@@ -1591,7 +1767,8 @@ def _final_overlay(
             f"frame={frame_index} t={time_seconds:.3f}s area={metrics.area_px}px",
             (
                 f"vision={health.status.value} q={health.quality:.2f} "
-                f"registration={registration.method} err={registration.error:.1f}"
+                f"registration={registration.method} err={registration.error:.1f} "
+                f"armed={'yes' if alert_armed else 'no'}"
             ),
             (
                 "auto-pause=eligible"
