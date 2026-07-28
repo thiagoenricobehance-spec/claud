@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from enum import Enum
 from typing import Any
 
@@ -9,8 +9,10 @@ import cv2
 import numpy as np
 
 from .config import DetectorConfig
-from .masks import MaskSpec
+from .health import VisionHealth, VisionHealthMonitor, VisionStatus
+from .masks import MaskDiagnostics, MaskSpec
 from .stabilization import BedStabilizer, RegistrationResult
+from .tracking import TemporalObjectTracker
 
 
 class DetectorState(str, Enum):
@@ -30,6 +32,7 @@ class CandidateMetrics:
     displacement_dx: float = 0.0
     displacement_dy: float = 0.0
     displacement_px: float = 0.0
+    displacement_mm: float | None = None
     raw_anchor_motion_px: float = 0.0
     local_bed_motion_px: float = 0.0
     mass_displacement_px: float = 0.0
@@ -39,6 +42,15 @@ class CandidateMetrics:
     pair_balance: float = 0.0
     solidity: float = 0.0
     extent: float = 0.0
+    edge_density: float = 0.0
+    laplacian_mean: float = 0.0
+    filamentarity: float = 0.0
+    track_id: int = 0
+    track_age_frames: int = 0
+    track_continuity: float = 0.0
+    centroid_x: float = 0.0
+    centroid_y: float = 0.0
+    part_seed_index: int | None = None
     score: float = 0.0
     reason: str = ""
 
@@ -55,20 +67,25 @@ class FrameEvidence:
 @dataclass(slots=True)
 class EventRecord:
     event_id: int
+    track_id: int
     pre_alert_frame: int
     pre_alert_time: float
     first_evidence_frame: int
     first_evidence_time: float
+    pre_alert_reason: str
     confirmed_frame: int | None = None
     confirmed_time: float | None = None
     first_confirm_evidence_frame: int | None = None
     first_confirm_evidence_time: float | None = None
+    confirmed_reason: str | None = None
     end_frame: int | None = None
     end_time: float | None = None
     duration_seconds: float = 0.0
     max_area_px: int = 0
     max_displacement_px: float = 0.0
+    max_displacement_mm: float | None = None
     max_score: float = 0.0
+    auto_pause_eligible: bool = False
     reason: str = ""
     status: str = "pre_alert"
 
@@ -82,8 +99,11 @@ class DetectionResult:
     time_seconds: float
     state: DetectorState
     transition: str | None
+    health_transition: str | None
     registration: RegistrationResult
+    vision_health: VisionHealth
     metrics: CandidateMetrics
+    safety: SafetyDecision
     current: np.ndarray
     baseline: np.ndarray
     previous: np.ndarray
@@ -92,6 +112,16 @@ class DetectionResult:
     flow_overlay: np.ndarray
     final_overlay: np.ndarray
     event: EventRecord | None
+
+
+@dataclass(slots=True, frozen=True)
+class SafetyDecision:
+    """Advisory decision; this module never sends a printer command."""
+
+    auto_pause_eligible: bool
+    evidence_frames: int
+    blockers: tuple[str, ...]
+    reason: str
 
 
 class PieceShiftDetector:
@@ -103,24 +133,34 @@ class PieceShiftDetector:
         mask_spec: MaskSpec | None = None,
     ) -> None:
         self.config = config or DetectorConfig()
+        self.config.validate()
         self.mask_spec = mask_spec or MaskSpec()
         self.state = DetectorState.WARMUP
         self._stabilizer: BedStabilizer | None = None
         self._roi: np.ndarray | None = None
         self._registration_mask: np.ndarray | None = None
         self._ignore_mask: np.ndarray | None = None
+        self._part_seed_masks: list[np.ndarray] = []
+        self._metric_homography: np.ndarray | None = None
+        self._mask_diagnostics: MaskDiagnostics | None = None
         self._warmup: list[np.ndarray] = []
         self._baseline_float: np.ndarray | None = None
         self._previous: np.ndarray | None = None
-        self._history: deque[FrameEvidence] = deque(
-            maxlen=max(self.config.pre_window, self.config.confirm_window)
-        )
+        self._history: deque[FrameEvidence] = deque(maxlen=512)
         self._events: list[EventRecord] = []
         self._active_event: EventRecord | None = None
         self._clear_count = 0
         self._cooldown_count = 0
+        self._cooldown_started_at: float | None = None
+        self._last_evidence_time: float | None = None
+        self._pause_evidence_count = 0
         self._registration_failures = 0
         self._scene_resets = 0
+        self._health_monitor = VisionHealthMonitor(self.config)
+        self._health = self._health_monitor.warming()
+        self._tracker = TemporalObjectTracker(self.config)
+        self._last_time_seconds: float | None = None
+        self._working_shape: tuple[int, int] | None = None
 
     @property
     def events(self) -> list[EventRecord]:
@@ -134,9 +174,45 @@ class PieceShiftDetector:
     def scene_resets(self) -> int:
         return self._scene_resets
 
+    @property
+    def vision_health(self) -> VisionHealth:
+        return self._health
+
+    @property
+    def mask_diagnostics(self) -> MaskDiagnostics | None:
+        return self._mask_diagnostics
+
+    @property
+    def roi_mask(self) -> np.ndarray | None:
+        return None if self._roi is None else self._roi.copy()
+
+    @property
+    def registration_mask(self) -> np.ndarray | None:
+        return (
+            None if self._registration_mask is None else self._registration_mask.copy()
+        )
+
     def process(
-        self, frame: np.ndarray, frame_index: int, time_seconds: float
+        self,
+        frame: np.ndarray,
+        frame_index: int,
+        time_seconds: float,
+        *,
+        external_suspicion: bool | None = None,
+        external_trigger: bool = False,
     ) -> DetectionResult | None:
+        _validate_frame(frame, frame_index, time_seconds)
+        if (
+            self._last_time_seconds is not None
+            and time_seconds < self._last_time_seconds
+        ):
+            raise ValueError("time_seconds must be monotonic")
+        analysis_gap = (
+            self._last_time_seconds is not None
+            and time_seconds - self._last_time_seconds
+            > self.config.max_analysis_gap_seconds
+        )
+        self._last_time_seconds = time_seconds
         frame = self._resize(frame)
         if self._stabilizer is None:
             self._initialize(frame)
@@ -153,6 +229,10 @@ class PieceShiftDetector:
                 self._begin_scene_warmup(frame, frame_index, time_seconds)
                 return None
 
+        self._health, health_transition = self._health_monitor.update(
+            registration, baseline_ready=self.ready
+        )
+
         if not self.ready:
             self._warmup.append(current)
             if len(self._warmup) >= self.config.warmup_frames:
@@ -168,6 +248,7 @@ class PieceShiftDetector:
                 self._stabilizer = BedStabilizer(
                     median, self._registration_mask, self.config
                 )
+                self._health = self._health_monitor.reset()
                 self.state = DetectorState.STABLE
             return None
 
@@ -176,6 +257,15 @@ class PieceShiftDetector:
         assert self._roi is not None
         baseline = np.clip(self._baseline_float, 0, 255).astype(np.uint8)
         previous = self._previous
+
+        if analysis_gap:
+            # Optical flow over a long stream outage is meaningless. Preserve
+            # the long-term baseline, discard short-term votes, and re-anchor.
+            self._previous = current.copy()
+            self._history.clear()
+            self._tracker.reset()
+            self._pause_evidence_count = 0
+            return None
 
         normalized_current = _photometric_align(
             current, baseline, self._registration_mask
@@ -187,17 +277,10 @@ class PieceShiftDetector:
         previous_score, previous_mask = self._segment_change(
             normalized_current, normalized_previous, against_previous=True
         )
-        flow = cv2.calcOpticalFlowFarneback(
+        flow = _dense_flow(
             cv2.cvtColor(normalized_previous, cv2.COLOR_BGR2GRAY),
             cv2.cvtColor(normalized_current, cv2.COLOR_BGR2GRAY),
-            None,
-            0.5,
-            3,
-            19,
-            3,
-            5,
-            1.2,
-            0,
+            self.config.dense_flow_scale,
         )
 
         metrics, candidate_mask = self._best_candidate(
@@ -209,25 +292,53 @@ class PieceShiftDetector:
             previous_score,
             previous_mask,
             flow,
+            frame_index,
         )
         transition = self._update_state(
-            metrics, frame_index, time_seconds, registration.ok
+            metrics,
+            frame_index,
+            time_seconds,
+            self._health,
+            external_suspicion=external_suspicion,
+            external_trigger=external_trigger,
         )
         event_for_result = self._active_event
-        if transition in ("confirmed_shift_ended", "pre_alert_cleared") and self._events:
+        if (
+            transition in ("confirmed_shift_ended", "pre_alert_cleared")
+            and self._events
+        ):
             event_for_result = self._events[-1]
-        self._adapt_baseline(normalized_current, candidate_mask, metrics)
+        self._adapt_baseline(
+            normalized_current,
+            candidate_mask,
+            metrics,
+            external_suspicion=external_suspicion,
+        )
+        self._update_part_seed(metrics)
         self._previous = current.copy()
+
+        safety = self._safety_decision(metrics, self._health)
+        if self._active_event is not None and safety.auto_pause_eligible:
+            self._active_event.auto_pause_eligible = True
 
         diff_overlay = _diff_overlay(current, diff_mask, metrics.bbox)
         flow_overlay = _flow_overlay(
-            current, flow, self.config.flow_grid_step, metrics.bbox
+            current,
+            flow,
+            self.config.kernel_px(
+                self.config.flow_grid_step, current.shape[:2], minimum=7
+            ),
+            metrics.bbox,
         )
         final_overlay = _final_overlay(
             current,
             metrics,
             self.state,
+            transition,
+            event_for_result,
             registration,
+            self._health,
+            safety,
             frame_index,
             time_seconds,
         )
@@ -236,8 +347,11 @@ class PieceShiftDetector:
             time_seconds=time_seconds,
             state=self.state,
             transition=transition,
+            health_transition=health_transition,
             registration=registration,
+            vision_health=self._health,
             metrics=metrics,
+            safety=safety,
             current=current,
             baseline=baseline,
             previous=previous,
@@ -260,9 +374,25 @@ class PieceShiftDetector:
             margin_ratio=self.config.roi_margin_ratio,
             registration_band_ratio=self.config.registration_band_ratio,
         )
-        self._stabilizer = BedStabilizer(
-            frame, self._registration_mask, self.config
+        self._working_shape = frame.shape[:2]
+        self._mask_diagnostics = scaled_spec.diagnose(
+            frame,
+            self._roi,
+            self._registration_mask,
+            min_roi_area_ratio=self.config.min_roi_area_ratio,
+            max_roi_area_ratio=self.config.max_roi_area_ratio,
+            min_registration_area_ratio=self.config.min_registration_area_ratio,
+            min_registration_texture_std=self.config.min_registration_texture_std,
         )
+        if not self._mask_diagnostics.valid:
+            raise ValueError(
+                "Unsafe ROI/registration mask: "
+                + "; ".join(self._mask_diagnostics.issues)
+            )
+        self._part_seed_masks = scaled_spec.build_part_seeds(frame.shape[:2], self._roi)
+        if scaled_spec.metric_calibration is not None:
+            self._metric_homography = scaled_spec.metric_calibration.homography()
+        self._stabilizer = BedStabilizer(frame, self._registration_mask, self.config)
 
     def _begin_scene_warmup(
         self, frame: np.ndarray, frame_index: int, time_seconds: float
@@ -278,13 +408,16 @@ class PieceShiftDetector:
         self._active_event = None
         self._clear_count = 0
         self._cooldown_count = 0
+        self._cooldown_started_at = None
+        self._last_evidence_time = None
+        self._pause_evidence_count = 0
         self._registration_failures = 0
         self._scene_resets += 1
+        self._tracker.reset()
+        self._health = self._health_monitor.reset()
         self.state = DetectorState.WARMUP
         assert self._registration_mask is not None
-        self._stabilizer = BedStabilizer(
-            frame, self._registration_mask, self.config
-        )
+        self._stabilizer = BedStabilizer(frame, self._registration_mask, self.config)
         self._warmup.append(frame.copy())
 
     def _resize(self, frame: np.ndarray) -> np.ndarray:
@@ -327,7 +460,9 @@ class PieceShiftDetector:
         assert self._roi is not None
         binary = cv2.bitwise_and(binary, self._roi)
 
-        kernel_size = max(3, self.config.morphology_kernel | 1)
+        kernel_size = self.config.kernel_px(
+            self.config.morphology_kernel, current.shape[:2]
+        )
         kernel = cv2.getStructuringElement(
             cv2.MORPH_ELLIPSE, (kernel_size, kernel_size)
         )
@@ -345,11 +480,18 @@ class PieceShiftDetector:
         previous_score: np.ndarray,
         previous_mask: np.ndarray,
         flow: np.ndarray,
+        frame_index: int,
     ) -> tuple[CandidateMetrics, np.ndarray]:
         assert self._roi is not None
+        shape = self._roi.shape
+        baseline_gray = cv2.cvtColor(baseline, cv2.COLOR_BGR2GRAY)
+        current_gray = cv2.cvtColor(current, cv2.COLOR_BGR2GRAY)
+        previous_gray = cv2.cvtColor(previous, cv2.COLOR_BGR2GRAY)
+        current_edges = cv2.Canny(current_gray, 50, 150)
+        current_laplacian = np.abs(cv2.Laplacian(current_gray, cv2.CV_32F, ksize=3))
         roi_area = max(1, int(np.count_nonzero(self._roi)))
         min_area = max(
-            self.config.min_changed_area_px,
+            self.config.area_px(self.config.min_changed_area_px, shape),
             round(roi_area * self.config.min_changed_area_ratio),
         )
         max_area = round(roi_area * self.config.max_changed_area_ratio)
@@ -357,8 +499,8 @@ class PieceShiftDetector:
             diff_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
         )
 
-        best = CandidateMetrics(reason="no object-like persistent change")
-        best_mask = np.zeros_like(diff_mask)
+        candidates: list[CandidateMetrics] = []
+        candidate_masks: dict[int, np.ndarray] = {}
         for contour in contours:
             area = int(cv2.contourArea(contour))
             if area < min_area or area > max_area:
@@ -377,44 +519,59 @@ class PieceShiftDetector:
 
             component = np.zeros_like(diff_mask)
             cv2.drawContours(component, [contour], -1, 255, -1)
-            dilation = cv2.getStructuringElement(
-                cv2.MORPH_ELLIPSE,
-                (self.config.morphology_kernel * 3,) * 2,
+            support, part_seed_index = self._candidate_support(component)
+            support_contours, _ = cv2.findContours(
+                support, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
             )
-            support = cv2.dilate(component, dilation)
-            support = cv2.bitwise_and(support, self._roi)
+            if support_contours:
+                support_bbox = cv2.boundingRect(
+                    max(support_contours, key=cv2.contourArea)
+                )
+            else:
+                support_bbox = (x, y, width, height)
+            display_bbox = _union_bbox(support_bbox, (x, y, width, height))
 
             _, _, mass_displacement, _ = _sparse_translation(
-                cv2.cvtColor(baseline, cv2.COLOR_BGR2GRAY),
-                cv2.cvtColor(current, cv2.COLOR_BGR2GRAY),
+                baseline_gray,
+                current_gray,
                 support,
                 self.config,
             )
-            anchor_start = y + round(
-                height * (1.0 - self.config.anchor_band_ratio)
+            support_x, support_y, support_width, support_height = support_bbox
+            anchor_start = support_y + round(
+                support_height * (1.0 - self.config.anchor_band_ratio)
             )
-            anchor = cv2.bitwise_and(
-                support,
-                cv2.dilate(
-                    previous_mask,
-                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
-                ),
-            )
+            # The anchor is the lower band of the tracked physical mass, not
+            # merely the lower band of changed pixels. This is what separates
+            # vertical print growth from a footprint sliding on the bed.
+            anchor = support.copy()
             anchor[:anchor_start, :] = 0
             anchor = cv2.bitwise_and(anchor, self._roi)
             raw_dx, raw_dy, raw_anchor_motion, anchor_coherence = _sparse_translation(
-                cv2.cvtColor(previous, cv2.COLOR_BGR2GRAY),
-                cv2.cvtColor(current, cv2.COLOR_BGR2GRAY),
+                previous_gray,
+                current_gray,
                 anchor,
                 self.config,
             )
             outer = cv2.dilate(
-                component,
-                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (101, 101)),
+                support,
+                cv2.getStructuringElement(
+                    cv2.MORPH_ELLIPSE,
+                    (
+                        self.config.kernel_px(101, shape),
+                        self.config.kernel_px(101, shape),
+                    ),
+                ),
             )
             inner = cv2.dilate(
-                component,
-                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25)),
+                support,
+                cv2.getStructuringElement(
+                    cv2.MORPH_ELLIPSE,
+                    (
+                        self.config.kernel_px(25, shape),
+                        self.config.kernel_px(25, shape),
+                    ),
+                ),
             )
             local_bed = cv2.bitwise_and(outer, cv2.bitwise_not(inner))
             local_bed = cv2.bitwise_and(local_bed, self._roi)
@@ -424,48 +581,92 @@ class PieceShiftDetector:
                 cv2.bitwise_not(
                     cv2.dilate(
                         changed_union,
-                        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)),
+                        cv2.getStructuringElement(
+                            cv2.MORPH_ELLIPSE,
+                            (
+                                self.config.kernel_px(9, shape),
+                                self.config.kernel_px(9, shape),
+                            ),
+                        ),
                     )
                 ),
             )
-            bed_dx, bed_dy, local_bed_motion, _ = _sparse_translation(
-                cv2.cvtColor(previous, cv2.COLOR_BGR2GRAY),
-                cv2.cvtColor(current, cv2.COLOR_BGR2GRAY),
+            bed_dx, bed_dy, local_bed_motion, bed_coherence = _sparse_translation(
+                previous_gray,
+                current_gray,
                 local_bed,
                 self.config,
             )
-            dx = raw_dx - bed_dx
-            dy = raw_dy - bed_dy
+            if local_bed_motion > self.config.px(
+                self.config.max_local_bed_motion_px, shape
+            ):
+                # Registration already maps the frame into bed coordinates.
+                # A large "bed" vector here is almost always LK locking onto
+                # repeated part texture in the surrounding ring.
+                bed_coherence = 0.0
+            if anchor_coherence > 0.0:
+                dx = raw_dx - bed_dx if bed_coherence > 0.0 else raw_dx
+                dy = raw_dy - bed_dy if bed_coherence > 0.0 else raw_dy
+            else:
+                # Never turn a failed part track into a large residual by
+                # subtracting bed motion from zero.
+                dx = 0.0
+                dy = 0.0
             displacement = float(np.hypot(dx, dy))
-            previous_motion, dense_coherence = _dense_motion(
-                flow, cv2.bitwise_and(support, previous_mask)
-            )
+            previous_motion, dense_coherence = _dense_motion(flow, support)
             coherence = max(anchor_coherence, dense_coherence)
             pair_balance = _paired_change_balance(
                 baseline, current, support, self.config.min_diff_threshold
             )
             changed_mean = float(diff_score[component > 0].mean())
             area_ratio = area / roi_area
+            support_selected = support > 0
+            edge_density = (
+                float(np.mean(current_edges[support_selected] > 0))
+                if np.any(support_selected)
+                else 0.0
+            )
+            laplacian_mean = (
+                float(np.mean(current_laplacian[support_selected]))
+                if np.any(support_selected)
+                else 0.0
+            )
+            filamentarity = 0.5 * _ramp(
+                edge_density,
+                self.config.filament_edge_density_low,
+                self.config.filament_edge_density_high,
+            ) + 0.5 * _ramp(
+                laplacian_mean,
+                self.config.filament_laplacian_low,
+                self.config.filament_laplacian_high,
+            )
+            pre_anchor_px = self.config.px(self.config.min_pre_anchor_shift_px, shape)
+            confirm_anchor_px = self.config.px(
+                self.config.min_confirm_anchor_shift_px, shape
+            )
+            pre_mass_px = self.config.px(self.config.min_pre_shift_px, shape)
+            confirm_mass_px = self.config.px(self.config.min_confirm_shift_px, shape)
+            previous_motion_px = self.config.px(
+                self.config.min_previous_motion_px, shape
+            )
 
             area_score = _clamp(area / max(1.0, min_area * 4.0))
             displacement_score = _ramp(
                 displacement,
-                self.config.min_pre_anchor_shift_px,
-                self.config.min_confirm_anchor_shift_px * 1.7,
+                pre_anchor_px,
+                confirm_anchor_px * 1.7,
             )
             mass_displacement_score = _ramp(
                 mass_displacement,
-                self.config.min_pre_shift_px,
-                self.config.min_confirm_shift_px * 2.0,
+                pre_mass_px,
+                confirm_mass_px * 2.0,
             )
             motion_score = _ramp(
                 previous_motion,
-                self.config.min_previous_motion_px,
-                self.config.min_confirm_shift_px,
+                previous_motion_px,
+                confirm_mass_px,
             )
-            coherence_score = _ramp(
-                coherence, self.config.min_flow_coherence, 0.92
-            )
+            coherence_score = _ramp(coherence, self.config.min_flow_coherence, 0.92)
             pair_score = _ramp(pair_balance, self.config.min_pair_balance, 0.82)
             object_score = 0.55 * _clamp(solidity) + 0.45 * _clamp(extent / 0.65)
             score = (
@@ -479,7 +680,7 @@ class PieceShiftDetector:
             )
 
             gates = []
-            if displacement < self.config.min_pre_anchor_shift_px:
+            if displacement < pre_anchor_px:
                 gates.append("bed-contact anchor stayed fixed")
             if anchor_coherence < self.config.min_anchor_coherence:
                 gates.append("bed-contact motion not coherent")
@@ -487,10 +688,10 @@ class PieceShiftDetector:
                 gates.append("no paired vacated/occupied mass")
             if coherence < self.config.min_flow_coherence:
                 gates.append("motion not coherent")
-            if previous_motion < self.config.min_previous_motion_px and displacement < (
-                self.config.min_confirm_shift_px
-            ):
+            if previous_motion < previous_motion_px and displacement < confirm_mass_px:
                 gates.append("no immediate or accumulated motion")
+            if filamentarity > self.config.max_filamentarity:
+                gates.append("filamentary/deformable texture")
             if gates:
                 score *= 0.42
 
@@ -501,17 +702,25 @@ class PieceShiftDetector:
                 f"whole-mass displacement {mass_displacement:.2f}px",
                 f"paired-change balance {pair_balance:.2f}",
                 f"anchor coherence {anchor_coherence:.2f}",
+                f"filamentarity {filamentarity:.2f}",
             ]
             if gates:
                 reasons.append("gated: " + "; ".join(gates))
+            displacement_mm = self._vector_to_mm(
+                support_x + support_width / 2.0,
+                support_y + support_height * (1.0 - self.config.anchor_band_ratio / 2),
+                dx,
+                dy,
+            )
             candidate = CandidateMetrics(
-                bbox=(x, y, width, height),
+                bbox=display_bbox,
                 area_px=area,
                 area_ratio=area_ratio,
                 changed_mean=changed_mean,
                 displacement_dx=dx,
                 displacement_dy=dy,
                 displacement_px=displacement,
+                displacement_mm=displacement_mm,
                 raw_anchor_motion_px=raw_anchor_motion,
                 local_bed_motion_px=local_bed_motion,
                 mass_displacement_px=mass_displacement,
@@ -521,21 +730,129 @@ class PieceShiftDetector:
                 pair_balance=pair_balance,
                 solidity=solidity,
                 extent=extent,
+                edge_density=edge_density,
+                laplacian_mean=laplacian_mean,
+                filamentarity=filamentarity,
+                centroid_x=support_x + support_width / 2.0,
+                centroid_y=support_y + support_height / 2.0,
+                part_seed_index=part_seed_index,
                 score=float(_clamp(score)),
                 reason=", ".join(reasons),
             )
-            if candidate.score > best.score:
-                best = candidate
-                best_mask = component
-        return best, best_mask
+            candidates.append(candidate)
+            candidate_masks[id(candidate)] = component
+
+        preferred = (
+            self._active_event.track_id if self._active_event is not None else None
+        )
+        selected = self._tracker.update(
+            candidates, frame_index, preferred_track_id=preferred
+        )
+        if selected is None:
+            return (
+                CandidateMetrics(reason="no object-like persistent change"),
+                np.zeros_like(diff_mask),
+            )
+        return selected, candidate_masks[id(selected)]
+
+    def _candidate_support(
+        self, component: np.ndarray
+    ) -> tuple[np.ndarray, int | None]:
+        assert self._roi is not None
+        shape = component.shape
+        association_kernel = self.config.kernel_px(31, shape)
+        neighborhood = cv2.dilate(
+            component,
+            cv2.getStructuringElement(
+                cv2.MORPH_ELLIPSE, (association_kernel, association_kernel)
+            ),
+        )
+        component_area = max(1, int(np.count_nonzero(component)))
+        best_index: int | None = None
+        best_overlap = 0.0
+        for index, seed in enumerate(self._part_seed_masks):
+            overlap = np.count_nonzero(cv2.bitwise_and(neighborhood, seed))
+            ratio = float(overlap / component_area)
+            if ratio > best_overlap:
+                best_overlap = ratio
+                best_index = index
+
+        if best_index is None or best_overlap < 0.04:
+            component_contours, _ = cv2.findContours(
+                component, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+            )
+            component_bbox = (
+                cv2.boundingRect(max(component_contours, key=cv2.contourArea))
+                if component_contours
+                else None
+            )
+            if component_bbox is not None:
+                cx, cy, cw, ch = component_bbox
+                for index, seed in enumerate(self._part_seed_masks):
+                    seed_contours, _ = cv2.findContours(
+                        seed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+                    )
+                    if not seed_contours:
+                        continue
+                    sx, sy, sw, sh = cv2.boundingRect(
+                        max(seed_contours, key=cv2.contourArea)
+                    )
+                    horizontal_overlap = max(
+                        0, min(cx + cw, sx + sw) - max(cx, sx)
+                    ) / max(1, min(cw, sw))
+                    vertical_gap = max(0, sy - (cy + ch), cy - (sy + sh))
+                    if horizontal_overlap >= 0.28 and vertical_gap <= max(ch, sh) * 0.8:
+                        best_index = index
+                        best_overlap = 0.04
+                        break
+
+        if best_index is not None and best_overlap >= 0.04:
+            support = self._part_seed_masks[best_index].copy()
+            expansion = self.config.kernel_px(9, shape)
+            support = cv2.dilate(
+                support,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (expansion, expansion)),
+            )
+            return cv2.bitwise_and(support, self._roi), best_index
+
+        expansion = self.config.kernel_px(self.config.morphology_kernel * 3, shape)
+        support = cv2.dilate(
+            component,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (expansion, expansion)),
+        )
+        return cv2.bitwise_and(support, self._roi), None
 
     def _update_state(
         self,
         metrics: CandidateMetrics,
         frame_index: int,
         time_seconds: float,
-        registration_ok: bool,
+        health: VisionHealth,
+        *,
+        external_suspicion: bool | None,
+        external_trigger: bool,
     ) -> str | None:
+        assert self._working_shape is not None
+        shape = self._working_shape
+        pre_anchor_px = self.config.px(self.config.min_pre_anchor_shift_px, shape)
+        confirm_anchor_px = self.config.px(
+            self.config.min_confirm_anchor_shift_px, shape
+        )
+        strong_pre_residual_px = self.config.px(
+            self.config.strong_pre_residual_px, shape
+        )
+        strong_pre_raw_px = self.config.px(self.config.strong_pre_raw_anchor_px, shape)
+        strong_confirm_px = self.config.px(
+            self.config.strong_confirm_residual_px, shape
+        )
+        confirm_mass_px = self.config.px(self.config.min_confirm_shift_px, shape)
+        persistent_mass_px = self.config.px(
+            self.config.persistent_confirm_mass_px, shape
+        )
+        persistent_anchor_px = self.config.px(
+            self.config.persistent_confirm_anchor_px, shape
+        )
+        mass_instability_px = self.config.px(self.config.mass_instability_pre_px, shape)
         evidence = FrameEvidence(
             frame_index=frame_index,
             time_seconds=time_seconds,
@@ -544,71 +861,139 @@ class PieceShiftDetector:
             metrics=metrics,
         )
         self._history.append(evidence)
+        oldest = time_seconds - max(
+            self.config.pre_window_seconds,
+            self.config.confirm_window_seconds,
+            self.config.clear_seconds,
+        )
+        while self._history and self._history[0].time_seconds < oldest:
+            self._history.popleft()
 
         registration_allowed = (
-            registration_ok
-            or self._registration_failures <= self.config.registration_failure_grace
+            health.status in (VisionStatus.HEALTHY, VisionStatus.DEGRADED)
+            and self._registration_failures <= self.config.registration_failure_grace
+        )
+        seed_constraint_ok = bool(
+            not self._part_seed_masks or metrics.part_seed_index is not None
         )
         normal_pre_hit = bool(
             registration_allowed
+            and seed_constraint_ok
             and metrics.score >= self.config.pre_alert_score
-            and metrics.displacement_px >= self.config.min_pre_anchor_shift_px
+            and metrics.displacement_px >= pre_anchor_px
             and metrics.anchor_coherence >= self.config.min_anchor_coherence
+            and metrics.filamentarity <= self.config.max_filamentarity
+            and metrics.track_id > 0
+            and metrics.track_age_frames >= self.config.min_track_age_pre
         )
         bbox_height_ratio = 0.0
         if metrics.bbox is not None:
             _, _, bbox_width, bbox_height = metrics.bbox
             bbox_height_ratio = bbox_height / max(1, bbox_width)
         strong_pre_hit = bool(
-            registration_ok
+            external_suspicion is True
+            and health.status != VisionStatus.LOST
+            and seed_constraint_ok
             and metrics.score >= self.config.pre_alert_score
-            and metrics.displacement_px >= self.config.strong_pre_residual_px
-            and metrics.raw_anchor_motion_px
-            >= self.config.strong_pre_raw_anchor_px
-            and metrics.mass_displacement_px >= self.config.min_confirm_shift_px
+            and metrics.displacement_px >= strong_pre_residual_px
+            and metrics.raw_anchor_motion_px >= strong_pre_raw_px
+            and metrics.mass_displacement_px >= confirm_mass_px
             and metrics.anchor_coherence >= self.config.min_anchor_coherence
             and metrics.pair_balance >= self.config.min_pair_balance
-            and bbox_height_ratio
-            >= self.config.strong_pre_min_bbox_height_ratio
+            and metrics.filamentarity <= self.config.max_filamentarity
+            and metrics.track_id > 0
+            and bbox_height_ratio >= self.config.strong_pre_min_bbox_height_ratio
         )
-        pre_hit = normal_pre_hit or strong_pre_hit
+        mass_instability_pre_hit = bool(
+            external_trigger
+            and health.status != VisionStatus.LOST
+            and seed_constraint_ok
+            and metrics.score >= self.config.mass_instability_pre_score
+            and metrics.mass_displacement_px >= mass_instability_px
+            and metrics.pair_balance >= self.config.min_pair_balance
+            and metrics.filamentarity <= self.config.max_filamentarity
+            and metrics.track_id > 0
+            and metrics.track_continuity >= 0.55
+            and metrics.area_px > 0
+        )
+        pre_hit = normal_pre_hit or strong_pre_hit or mass_instability_pre_hit
+        same_event_track = bool(
+            self._active_event is None
+            or metrics.track_id == self._active_event.track_id
+        )
         normal_confirm_hit = bool(
-            registration_ok
+            health.confirmation_allowed
+            and same_event_track
+            and seed_constraint_ok
             and metrics.score >= self.config.confirmed_score
-            and metrics.displacement_px >= self.config.min_confirm_anchor_shift_px
+            and metrics.displacement_px >= confirm_anchor_px
             and metrics.anchor_coherence >= self.config.min_anchor_coherence
+            and metrics.filamentarity <= self.config.max_filamentarity
         )
         strong_confirm_hit = bool(
             normal_confirm_hit
-            and metrics.displacement_px >= self.config.strong_confirm_residual_px
-            and metrics.raw_anchor_motion_px
-            >= self.config.strong_confirm_residual_px
+            and metrics.displacement_px >= strong_confirm_px
+            and metrics.raw_anchor_motion_px >= strong_confirm_px
             and metrics.pair_balance >= self.config.min_pair_balance
         )
+        prior_motion_qualified = bool(
+            self._active_event is not None
+            and self._active_event.max_score
+            >= max(self.config.confirmed_score, self.config.persistent_confirm_score)
+            and self._active_event.max_displacement_px
+            >= max(confirm_anchor_px, persistent_anchor_px)
+        )
         persistent_shift_hit = bool(
-            registration_ok
+            health.confirmation_allowed
+            and same_event_track
             and self.state == DetectorState.PRE_ALERT
-            and metrics.mass_displacement_px
-            >= self.config.persistent_confirm_mass_px
+            and prior_motion_qualified
+            and metrics.mass_displacement_px >= persistent_mass_px
             and metrics.pair_balance >= self.config.min_pair_balance
+            and metrics.filamentarity <= self.config.max_filamentarity
+            and seed_constraint_ok
+            and metrics.track_continuity >= 0.55
             and metrics.area_px > 0
         )
         confirm_hit = normal_confirm_hit or persistent_shift_hit
 
         if self.state == DetectorState.COOLDOWN:
             self._cooldown_count += 1
-            if self._cooldown_count >= self.config.cooldown_frames:
+            elapsed = (
+                time_seconds - self._cooldown_started_at
+                if self._cooldown_started_at is not None
+                else 0.0
+            )
+            if strong_pre_hit:
+                # A high-energy physical jump must not be hidden by cooldown
+                # from an earlier weak/pre-alert-only event.
                 self.state = DetectorState.STABLE
                 self._cooldown_count = 0
+                self._cooldown_started_at = None
                 self._history.clear()
-            return None
+                self._history.append(evidence)
+            elif (
+                self._cooldown_count >= self.config.cooldown_frames
+                and elapsed >= self.config.cooldown_seconds
+            ):
+                self.state = DetectorState.STABLE
+                self._cooldown_count = 0
+                self._cooldown_started_at = None
+                self._history.clear()
+                return None
+            else:
+                return None
 
         pre_evidence = [
             item
             for item in list(self._history)[-self.config.pre_window :]
             if item.score >= self.config.pre_alert_score
-            and item.displacement_px >= self.config.min_pre_anchor_shift_px
+            and item.displacement_px >= pre_anchor_px
             and item.metrics.anchor_coherence >= self.config.min_anchor_coherence
+            and item.metrics.filamentarity <= self.config.max_filamentarity
+            and (not self._part_seed_masks or item.metrics.part_seed_index is not None)
+            and item.metrics.track_id == metrics.track_id
+            and time_seconds - item.time_seconds <= self.config.pre_window_seconds
         ]
         confirm_evidence = []
         for item in list(self._history)[-self.config.confirm_window :]:
@@ -616,42 +1001,83 @@ class PieceShiftDetector:
                 self._active_event is not None
                 and item.frame_index > self._active_event.pre_alert_frame
             )
+            same_track = bool(
+                self._active_event is not None
+                and item.metrics.track_id == self._active_event.track_id
+            )
             anchor_confirm = (
                 after_pre_alert
+                and same_track
                 and item.score >= self.config.confirmed_score
-                and item.displacement_px >= self.config.min_confirm_anchor_shift_px
+                and item.displacement_px >= confirm_anchor_px
                 and item.metrics.anchor_coherence >= self.config.min_anchor_coherence
+                and item.metrics.filamentarity <= self.config.max_filamentarity
+                and (
+                    not self._part_seed_masks
+                    or item.metrics.part_seed_index is not None
+                )
+                and time_seconds - item.time_seconds
+                <= self.config.confirm_window_seconds
             )
             displaced_state = (
                 self.state == DetectorState.PRE_ALERT
                 and after_pre_alert
-                and item.metrics.mass_displacement_px
-                >= self.config.persistent_confirm_mass_px
+                and same_track
+                and prior_motion_qualified
+                and item.metrics.mass_displacement_px >= persistent_mass_px
                 and item.metrics.pair_balance >= self.config.min_pair_balance
+                and item.metrics.filamentarity <= self.config.max_filamentarity
+                and (
+                    not self._part_seed_masks
+                    or item.metrics.part_seed_index is not None
+                )
+                and item.metrics.track_continuity >= 0.55
                 and item.metrics.area_px > 0
+                and time_seconds - item.time_seconds
+                <= self.config.confirm_window_seconds
             )
             if anchor_confirm or displaced_state:
                 confirm_evidence.append(item)
 
         transition: str | None = None
         entered_pre_alert = False
-        if self.state == DetectorState.STABLE and pre_hit:
-            if strong_pre_hit or len(pre_evidence) >= self.config.pre_hits:
-                first = evidence if strong_pre_hit else pre_evidence[0]
-                self._active_event = EventRecord(
-                    event_id=len(self._events) + 1,
-                    pre_alert_frame=frame_index,
-                    pre_alert_time=time_seconds,
-                    first_evidence_frame=first.frame_index,
-                    first_evidence_time=first.time_seconds,
-                    max_area_px=metrics.area_px,
-                    max_displacement_px=metrics.displacement_px,
-                    max_score=metrics.score,
-                    reason=metrics.reason,
-                )
-                self.state = DetectorState.PRE_ALERT
-                transition = "pre_alert"
-                entered_pre_alert = True
+        if (
+            self.state == DetectorState.STABLE
+            and pre_hit
+            and (
+                strong_pre_hit
+                or mass_instability_pre_hit
+                or len(pre_evidence) >= self.config.pre_hits
+            )
+        ):
+            first = (
+                evidence
+                if strong_pre_hit or mass_instability_pre_hit
+                else pre_evidence[0]
+            )
+            event_reason = (
+                "possible mass instability before contact motion; " + metrics.reason
+                if mass_instability_pre_hit
+                else metrics.reason
+            )
+            self._active_event = EventRecord(
+                event_id=len(self._events) + 1,
+                track_id=metrics.track_id,
+                pre_alert_frame=frame_index,
+                pre_alert_time=time_seconds,
+                first_evidence_frame=first.frame_index,
+                first_evidence_time=first.time_seconds,
+                pre_alert_reason=event_reason,
+                max_area_px=metrics.area_px,
+                max_displacement_px=metrics.displacement_px,
+                max_displacement_mm=metrics.displacement_mm,
+                max_score=metrics.score,
+                reason=event_reason,
+            )
+            self.state = DetectorState.PRE_ALERT
+            self._last_evidence_time = time_seconds
+            transition = "pre_alert"
+            entered_pre_alert = True
 
         if self._active_event is not None:
             event = self._active_event
@@ -659,43 +1085,147 @@ class PieceShiftDetector:
             event.max_displacement_px = max(
                 event.max_displacement_px, metrics.displacement_px
             )
-            if metrics.score >= event.max_score:
+            if metrics.displacement_mm is not None:
+                event.max_displacement_mm = max(
+                    event.max_displacement_mm or 0.0,
+                    metrics.displacement_mm,
+                )
+            if metrics.score > event.max_score:
                 event.max_score = metrics.score
                 event.reason = metrics.reason
             event.duration_seconds = max(0.0, time_seconds - event.pre_alert_time)
 
-        if self.state == DetectorState.PRE_ALERT and not entered_pre_alert:
-            if strong_confirm_hit or (
-                confirm_hit and len(confirm_evidence) >= self.config.confirm_hits
-            ):
-                first_confirm = evidence if strong_confirm_hit else confirm_evidence[0]
-                assert self._active_event is not None
-                self._active_event.confirmed_frame = frame_index
-                self._active_event.confirmed_time = time_seconds
-                self._active_event.first_confirm_evidence_frame = (
-                    first_confirm.frame_index
-                )
-                self._active_event.first_confirm_evidence_time = (
-                    first_confirm.time_seconds
-                )
-                self._active_event.status = "confirmed_shift"
-                self.state = DetectorState.CONFIRMED_SHIFT
-                transition = "confirmed_shift"
+        if (
+            self.state == DetectorState.PRE_ALERT
+            and not entered_pre_alert
+            and (
+                strong_confirm_hit
+                or (confirm_hit and len(confirm_evidence) >= self.config.confirm_hits)
+            )
+        ):
+            first_confirm = evidence if strong_confirm_hit else confirm_evidence[0]
+            assert self._active_event is not None
+            self._active_event.confirmed_frame = frame_index
+            self._active_event.confirmed_time = time_seconds
+            self._active_event.first_confirm_evidence_frame = first_confirm.frame_index
+            self._active_event.first_confirm_evidence_time = first_confirm.time_seconds
+            self._active_event.confirmed_reason = first_confirm.metrics.reason
+            self._active_event.status = "confirmed_shift"
+            self.state = DetectorState.CONFIRMED_SHIFT
+            transition = "confirmed_shift"
 
-        evidence_present = pre_hit or confirm_hit
+        evidence_present = bool(same_event_track and (pre_hit or confirm_hit))
         if self.state in (DetectorState.PRE_ALERT, DetectorState.CONFIRMED_SHIFT):
-            self._clear_count = 0 if evidence_present else self._clear_count + 1
-            if self._clear_count >= self.config.clear_frames:
+            if evidence_present:
+                self._clear_count = 0
+                self._last_evidence_time = time_seconds
+            else:
+                self._clear_count += 1
+            evidence_age = (
+                time_seconds - self._last_evidence_time
+                if self._last_evidence_time is not None
+                else float("inf")
+            )
+            if (
+                self._clear_count >= self.config.clear_frames
+                and evidence_age >= self.config.clear_seconds
+            ):
                 previous_state = self.state
                 self._close_event(frame_index, time_seconds)
                 self.state = DetectorState.COOLDOWN
+                self._cooldown_started_at = time_seconds
                 self._clear_count = 0
+                self._pause_evidence_count = 0
                 transition = (
                     "confirmed_shift_ended"
                     if previous_state == DetectorState.CONFIRMED_SHIFT
                     else "pre_alert_cleared"
                 )
         return transition
+
+    def _safety_decision(
+        self, metrics: CandidateMetrics, health: VisionHealth
+    ) -> SafetyDecision:
+        assert self._working_shape is not None
+        blockers: list[str] = []
+        if self.state != DetectorState.CONFIRMED_SHIFT:
+            blockers.append("shift is not confirmed")
+        if not health.confirmation_allowed:
+            blockers.append(f"vision is {health.status.value}")
+        if metrics.score < self.config.pause_min_score:
+            blockers.append(
+                f"score {metrics.score:.2f}<{self.config.pause_min_score:.2f}"
+            )
+        pause_displacement = self.config.px(
+            self.config.pause_min_displacement_px, self._working_shape
+        )
+        if metrics.displacement_px < pause_displacement:
+            blockers.append(
+                f"displacement {metrics.displacement_px:.2f}px"
+                f"<{pause_displacement:.2f}px"
+            )
+        if (
+            self._active_event is not None
+            and metrics.track_id != self._active_event.track_id
+        ):
+            blockers.append("evidence belongs to a different object track")
+
+        if blockers:
+            self._pause_evidence_count = 0
+        else:
+            self._pause_evidence_count += 1
+        eligible = self._pause_evidence_count >= self.config.pause_confirm_frames
+        return SafetyDecision(
+            auto_pause_eligible=eligible,
+            evidence_frames=self._pause_evidence_count,
+            blockers=tuple(blockers),
+            reason=(
+                "confirmed shift satisfies conservative pause policy"
+                if eligible
+                else "; ".join(blockers)
+                or "waiting for additional high-confidence frames"
+            ),
+        )
+
+    def _vector_to_mm(self, x: float, y: float, dx: float, dy: float) -> float | None:
+        if self._metric_homography is None:
+            return None
+        points = np.asarray([[[x, y]], [[x + dx, y + dy]]], dtype=np.float32)
+        world = cv2.perspectiveTransform(points, self._metric_homography)
+        vector = world[1, 0] - world[0, 0]
+        return float(np.linalg.norm(vector))
+
+    def _update_part_seed(self, metrics: CandidateMetrics) -> None:
+        if (
+            self.state not in (DetectorState.PRE_ALERT, DetectorState.CONFIRMED_SHIFT)
+            or metrics.part_seed_index is None
+            or metrics.part_seed_index >= len(self._part_seed_masks)
+            or metrics.anchor_coherence < self.config.min_anchor_coherence
+            or self._working_shape is None
+            or metrics.displacement_px
+            < self.config.px(self.config.min_pre_anchor_shift_px, self._working_shape)
+        ):
+            return
+        # Follow the part after a credible relative translation so subsequent
+        # frames keep sampling its physical lower/contact region.
+        matrix = np.float32(
+            [
+                [1.0, 0.0, metrics.displacement_dx],
+                [0.0, 1.0, metrics.displacement_dy],
+            ]
+        )
+        seed = self._part_seed_masks[metrics.part_seed_index]
+        shifted = cv2.warpAffine(
+            seed,
+            matrix,
+            (seed.shape[1], seed.shape[0]),
+            flags=cv2.INTER_NEAREST,
+            borderMode=cv2.BORDER_CONSTANT,
+        )
+        assert self._roi is not None
+        self._part_seed_masks[metrics.part_seed_index] = cv2.bitwise_and(
+            shifted, self._roi
+        )
 
     def _close_event(self, frame_index: int, time_seconds: float) -> None:
         if self._active_event is None:
@@ -707,18 +1237,38 @@ class PieceShiftDetector:
         )
         self._events.append(self._active_event)
         self._active_event = None
+        self._last_evidence_time = None
 
     def _adapt_baseline(
         self,
         current: np.ndarray,
         candidate_mask: np.ndarray,
         metrics: CandidateMetrics,
+        *,
+        external_suspicion: bool | None,
     ) -> None:
         assert self._baseline_float is not None
         assert self._roi is not None
+        assert self._working_shape is not None
+        if external_suspicion is True or self._health.status != VisionStatus.HEALTHY:
+            return
+        if external_suspicion is False and self.state == DetectorState.STABLE:
+            # The every-frame gate has explicitly declared this interval
+            # quiet. Track the most recent trusted scene aggressively so
+            # timelapse growth cannot accumulate into a false translation.
+            cv2.accumulateWeighted(
+                current.astype(np.float32),
+                self._baseline_float,
+                self.config.trusted_baseline_alpha,
+                mask=self._roi,
+            )
+            return
+        protection_kernel = self.config.kernel_px(21, self._working_shape)
         protected = cv2.dilate(
             candidate_mask,
-            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21)),
+            cv2.getStructuringElement(
+                cv2.MORPH_ELLIPSE, (protection_kernel, protection_kernel)
+            ),
         )
         adapt_mask = cv2.bitwise_and(self._roi, cv2.bitwise_not(protected))
         alpha = self.config.baseline_alpha
@@ -732,7 +1282,8 @@ class PieceShiftDetector:
         )
         if (
             self.state == DetectorState.STABLE
-            and metrics.displacement_px < self.config.min_pre_anchor_shift_px
+            and metrics.displacement_px
+            < self.config.px(self.config.min_pre_anchor_shift_px, self._working_shape)
             and np.any(candidate_mask)
         ):
             cv2.accumulateWeighted(
@@ -786,23 +1337,37 @@ def _sparse_translation(
     mask: np.ndarray,
     config: DetectorConfig,
 ) -> tuple[float, float, float, float]:
+    shape = baseline.shape[:2]
+    min_distance = max(3, round(config.px(5.0, shape, minimum=3.0)))
+    block_size = config.kernel_px(5, shape)
+    window_size = config.kernel_px(25, shape, minimum=15)
     points = cv2.goodFeaturesToTrack(
         baseline,
         maxCorners=config.sparse_max_corners,
         qualityLevel=0.01,
-        minDistance=5,
+        minDistance=min_distance,
         mask=mask,
-        blockSize=5,
+        blockSize=block_size,
     )
     if points is None or len(points) < 6:
         return 0.0, 0.0, 0.0, 0.0
     forward, status_forward, _ = cv2.calcOpticalFlowPyrLK(
-        baseline, current, points, None, winSize=(25, 25), maxLevel=3
+        baseline,
+        current,
+        points,
+        None,
+        winSize=(window_size, window_size),
+        maxLevel=3,
     )
     if forward is None:
         return 0.0, 0.0, 0.0, 0.0
     backward, status_backward, _ = cv2.calcOpticalFlowPyrLK(
-        current, baseline, forward, None, winSize=(25, 25), maxLevel=3
+        current,
+        baseline,
+        forward,
+        None,
+        winSize=(window_size, window_size),
+        maxLevel=3,
     )
     if backward is None:
         return 0.0, 0.0, 0.0, 0.0
@@ -810,7 +1375,7 @@ def _sparse_translation(
     valid = (
         (status_forward.reshape(-1) > 0)
         & (status_backward.reshape(-1) > 0)
-        & (fb_error <= config.sparse_fb_error)
+        & (fb_error <= config.px(config.sparse_fb_error, shape, minimum=0.75))
     )
     vectors = (forward - points).reshape(-1, 2)[valid]
     if len(vectors) < 5:
@@ -818,7 +1383,7 @@ def _sparse_translation(
     median = np.median(vectors, axis=0)
     residual = np.linalg.norm(vectors - median, axis=1)
     mad = float(np.median(np.abs(residual - np.median(residual))))
-    inliers = vectors[residual <= max(1.5, 3.5 * mad)]
+    inliers = vectors[residual <= max(config.px(1.5, shape, minimum=0.75), 3.5 * mad)]
     if len(inliers) < 4:
         return 0.0, 0.0, 0.0, 0.0
     median = np.median(inliers, axis=0)
@@ -849,6 +1414,42 @@ def _dense_motion(flow: np.ndarray, mask: np.ndarray) -> tuple[float, float]:
         )
     )
     return motion, coherence
+
+
+def _dense_flow(previous: np.ndarray, current: np.ndarray, scale: float) -> np.ndarray:
+    if scale < 0.999:
+        width = max(32, round(previous.shape[1] * scale))
+        height = max(24, round(previous.shape[0] * scale))
+        previous_work = cv2.resize(
+            previous, (width, height), interpolation=cv2.INTER_AREA
+        )
+        current_work = cv2.resize(
+            current, (width, height), interpolation=cv2.INTER_AREA
+        )
+    else:
+        previous_work = previous
+        current_work = current
+        scale = 1.0
+    flow = cv2.calcOpticalFlowFarneback(
+        previous_work,
+        current_work,
+        None,
+        0.5,
+        3,
+        17,
+        3,
+        5,
+        1.2,
+        0,
+    )
+    if scale < 0.999:
+        flow = cv2.resize(
+            flow,
+            (previous.shape[1], previous.shape[0]),
+            interpolation=cv2.INTER_LINEAR,
+        )
+        flow /= scale
+    return flow
 
 
 def _paired_change_balance(
@@ -929,7 +1530,11 @@ def _final_overlay(
     frame: np.ndarray,
     metrics: CandidateMetrics,
     state: DetectorState,
+    transition: str | None,
+    event: EventRecord | None,
     registration: RegistrationResult,
+    health: VisionHealth,
+    safety: SafetyDecision,
     frame_index: int,
     time_seconds: float,
 ) -> np.ndarray:
@@ -943,16 +1548,58 @@ def _final_overlay(
         cv2.rectangle(overlay, (x, y), (x + width, y + height), color, 3)
         cv2.drawContours(
             overlay,
-            [np.array([[[x, y]], [[x + width, y]], [[x + width, y + height]], [[x, y + height]]])],
+            [
+                np.array(
+                    [
+                        [[x, y]],
+                        [[x + width, y]],
+                        [[x + width, y + height]],
+                        [[x, y + height]],
+                    ]
+                )
+            ],
             -1,
             color,
             1,
         )
     lines = [
-        f"{state.value} score={metrics.score:.2f} shift={metrics.displacement_px:.2f}px",
-        f"frame={frame_index} t={time_seconds:.3f}s area={metrics.area_px}px",
-        f"registration={registration.method} ok={registration.ok} err={registration.error:.1f}",
+        f"{state.value} track={metrics.track_id} transition={transition or '-'}",
+        (
+            f"instant score={metrics.score:.2f} "
+            f"anchor={metrics.displacement_px:.2f}px "
+            f"mass={metrics.mass_displacement_px:.2f}px"
+            + (
+                f" shift={metrics.displacement_mm:.2f}mm"
+                if metrics.displacement_mm is not None
+                else ""
+            )
+        ),
     ]
+    if event is not None:
+        evidence_frame = (
+            event.first_confirm_evidence_frame
+            if event.status == "confirmed_shift"
+            else event.first_evidence_frame
+        )
+        lines.append(
+            f"event max_score={event.max_score:.2f} "
+            f"max_shift={event.max_displacement_px:.2f}px "
+            f"evidence_frame={evidence_frame}"
+        )
+    lines.extend(
+        [
+            f"frame={frame_index} t={time_seconds:.3f}s area={metrics.area_px}px",
+            (
+                f"vision={health.status.value} q={health.quality:.2f} "
+                f"registration={registration.method} err={registration.error:.1f}"
+            ),
+            (
+                "auto-pause=eligible"
+                if safety.auto_pause_eligible
+                else f"auto-pause=blocked ({len(safety.blockers)})"
+            ),
+        ]
+    )
     for index, line in enumerate(lines):
         y = 28 + index * 25
         cv2.putText(
@@ -978,10 +1625,36 @@ def _final_overlay(
     return overlay
 
 
+def _validate_frame(frame: np.ndarray, frame_index: int, time_seconds: float) -> None:
+    if not isinstance(frame, np.ndarray) or frame.size == 0:
+        raise ValueError("frame must be a non-empty numpy array")
+    if frame.dtype != np.uint8:
+        raise ValueError("frame must use uint8 pixels")
+    if frame.ndim != 3 or frame.shape[2] != 3:
+        raise ValueError("frame must be a BGR image with shape HxWx3")
+    if frame_index < 0:
+        raise ValueError("frame_index cannot be negative")
+    if not np.isfinite(time_seconds) or time_seconds < 0:
+        raise ValueError("time_seconds must be finite and non-negative")
+
+
 def _ramp(value: float, low: float, high: float) -> float:
     if high <= low:
         return float(value >= high)
     return _clamp((value - low) / (high - low))
+
+
+def _union_bbox(
+    first: tuple[int, int, int, int],
+    second: tuple[int, int, int, int],
+) -> tuple[int, int, int, int]:
+    ax, ay, aw, ah = first
+    bx, by, bw, bh = second
+    left = min(ax, bx)
+    top = min(ay, by)
+    right = max(ax + aw, bx + bw)
+    bottom = max(ay + ah, by + bh)
+    return left, top, right - left, bottom - top
 
 
 def _clamp(value: float) -> float:

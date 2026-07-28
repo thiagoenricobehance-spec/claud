@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "roi_file": "videoteste.roi.json",
+  "cases": [
+    {
+      "name": "tower_physical_collapse",
+      "start": 30.0,
+      "end": 35.0,
+      "expected_event_count": 1,
+      "expected_confirmed_count": 1,
+      "expected_pre_alert_time": 32.916667,
+      "expected_confirmed_time": 33.033333,
+      "time_tolerance_seconds": 0.05
+    },
+    {
+      "name": "spaghetti_without_rigid_shift",
+      "start": 40.0,
+      "end": 45.0,
+      "expected_event_count": 0,
+      "expected_confirmed_count": 0
+    },
+    {
+      "name": "normal_window_60",
+      "start": 60.0,
+      "end": 65.0,
+      "expected_event_count": 0,
+      "expected_confirmed_count": 0
+    },
+    {
+      "name": "normal_window_70",
+      "start": 70.0,
+      "end": 75.0,
+      "expected_event_count": 0,
+      "expected_confirmed_count": 0
+    },
+    {
+      "name": "scene_cut_window",
+      "start": 88.0,
+      "end": 97.0,
+      "expected_event_count": 0,
+      "expected_confirmed_count": 0
+    },
+    {
+      "name": "blue_part_target_shift",
+      "start": 96.0,
+      "end": 102.35,
+      "expected_event_count": 1,
+      "expected_confirmed_count": 1,
+      "expected_pre_alert_time": 101.966667,
+      "expected_confirmed_time": 102.016667,
+      "time_tolerance_seconds": 0.02
+    }
+  ]
+}

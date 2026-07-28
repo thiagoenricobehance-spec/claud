@@ -1,16 +1,76 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable
 
 import cv2
 import numpy as np
 
-
 Point = tuple[int, int]
 Rect = tuple[int, int, int, int]
+
+
+@dataclass(slots=True)
+class MetricCalibration:
+    """Image-to-bed-plane correspondence for optional millimetre output."""
+
+    image_points: list[Point]
+    world_points_mm: list[tuple[float, float]]
+
+    @classmethod
+    def from_json(cls, raw: object) -> MetricCalibration | None:
+        if raw is None:
+            return None
+        if not isinstance(raw, dict):
+            raise ValueError("metric_calibration must be an object")
+        image = _points(raw.get("image_points"))
+        world_raw = raw.get("world_points_mm")
+        if image is None or not isinstance(world_raw, list):
+            raise ValueError(
+                "metric_calibration requires image_points and world_points_mm"
+            )
+        world = [(float(point[0]), float(point[1])) for point in world_raw]
+        calibration = cls(image_points=image, world_points_mm=world)
+        calibration.validate()
+        return calibration
+
+    def validate(self) -> None:
+        if len(self.image_points) < 4:
+            raise ValueError("metric_calibration needs at least four image points")
+        if len(self.image_points) != len(self.world_points_mm):
+            raise ValueError(
+                "metric_calibration image/world point counts must be equal"
+            )
+
+    def scaled(self, scale: float) -> MetricCalibration:
+        return MetricCalibration(
+            image_points=[
+                (round(x * scale), round(y * scale)) for x, y in self.image_points
+            ],
+            world_points_mm=list(self.world_points_mm),
+        )
+
+    def homography(self) -> np.ndarray:
+        self.validate()
+        matrix, _ = cv2.findHomography(
+            np.asarray(self.image_points, dtype=np.float32),
+            np.asarray(self.world_points_mm, dtype=np.float32),
+            method=0,
+        )
+        if matrix is None or not np.isfinite(matrix).all():
+            raise ValueError("metric_calibration points are geometrically degenerate")
+        return matrix
+
+
+@dataclass(slots=True, frozen=True)
+class MaskDiagnostics:
+    roi_area_ratio: float
+    registration_area_ratio: float
+    registration_texture_std: float
+    valid: bool
+    issues: tuple[str, ...]
 
 
 @dataclass(slots=True)
@@ -20,17 +80,27 @@ class MaskSpec:
     bed_polygon: list[Point] | None = None
     registration_polygon: list[Point] | None = None
     ignore_rects: list[Rect] = field(default_factory=list)
+    part_seed_polygons: list[list[Point]] = field(default_factory=list)
+    metric_calibration: MetricCalibration | None = None
 
     @classmethod
-    def from_json(cls, path: str | Path) -> "MaskSpec":
+    def from_json(cls, path: str | Path) -> MaskSpec:
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
         return cls(
             bed_polygon=_points(raw.get("bed_polygon")),
             registration_polygon=_points(raw.get("registration_polygon")),
-            ignore_rects=[tuple(map(int, rect)) for rect in raw.get("ignore_rects", [])],
+            ignore_rects=[
+                tuple(map(int, rect)) for rect in raw.get("ignore_rects", [])
+            ],
+            part_seed_polygons=[
+                _points(polygon) or [] for polygon in raw.get("part_seed_polygons", [])
+            ],
+            metric_calibration=MetricCalibration.from_json(
+                raw.get("metric_calibration")
+            ),
         )
 
-    def scaled(self, scale: float) -> "MaskSpec":
+    def scaled(self, scale: float) -> MaskSpec:
         def scale_points(points: list[Point] | None) -> list[Point] | None:
             if points is None:
                 return None
@@ -40,8 +110,17 @@ class MaskSpec:
             bed_polygon=scale_points(self.bed_polygon),
             registration_polygon=scale_points(self.registration_polygon),
             ignore_rects=[
-                tuple(round(value * scale) for value in rect) for rect in self.ignore_rects
+                tuple(round(value * scale) for value in rect)
+                for rect in self.ignore_rects
             ],
+            part_seed_polygons=[
+                scale_points(polygon) or [] for polygon in self.part_seed_polygons
+            ],
+            metric_calibration=(
+                self.metric_calibration.scaled(scale)
+                if self.metric_calibration is not None
+                else None
+            ),
         )
 
     def build(
@@ -90,6 +169,54 @@ class MaskSpec:
         registration[ignore > 0] = 0
         return roi, registration, ignore
 
+    def build_part_seeds(
+        self, shape: tuple[int, int], roi: np.ndarray
+    ) -> list[np.ndarray]:
+        masks: list[np.ndarray] = []
+        for polygon in self.part_seed_polygons:
+            if len(polygon) < 3:
+                raise ValueError(
+                    "part_seed_polygons entries need at least three points"
+                )
+            mask = np.zeros(shape, dtype=np.uint8)
+            cv2.fillPoly(mask, [np.asarray(polygon, np.int32)], 255)
+            masks.append(cv2.bitwise_and(mask, roi))
+        return masks
+
+    @staticmethod
+    def diagnose(
+        frame: np.ndarray,
+        roi: np.ndarray,
+        registration: np.ndarray,
+        *,
+        min_roi_area_ratio: float,
+        max_roi_area_ratio: float,
+        min_registration_area_ratio: float,
+        min_registration_texture_std: float,
+    ) -> MaskDiagnostics:
+        pixels = max(1, roi.size)
+        roi_ratio = float(np.count_nonzero(roi) / pixels)
+        registration_ratio = float(np.count_nonzero(registration) / pixels)
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        texture_values = gray[registration > 0]
+        texture_std = float(np.std(texture_values)) if texture_values.size else 0.0
+        issues: list[str] = []
+        if roi_ratio < min_roi_area_ratio:
+            issues.append("bed ROI is too small")
+        if roi_ratio > max_roi_area_ratio:
+            issues.append("bed ROI is too broad")
+        if registration_ratio < min_registration_area_ratio:
+            issues.append("registration region is too small")
+        if texture_std < min_registration_texture_std:
+            issues.append("registration region has insufficient texture")
+        return MaskDiagnostics(
+            roi_area_ratio=roi_ratio,
+            registration_area_ratio=registration_ratio,
+            registration_texture_std=texture_std,
+            valid=not issues,
+            issues=tuple(issues),
+        )
+
 
 def parse_polygon(value: str | None) -> list[Point] | None:
     if not value:
@@ -117,4 +244,3 @@ def _points(values: object) -> list[Point] | None:
     if values is None:
         return None
     return [(int(point[0]), int(point[1])) for point in values]  # type: ignore[index]
-
