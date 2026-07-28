@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/piece-shift-detector/summary-v4.schema.json",
+  "title": "Piece shift detector audit summary",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_version",
+    "detector",
+    "detector_version",
+    "input",
+    "input_sha256",
+    "source_fps",
+    "processed_frames",
+    "monitoring_availability",
+    "events",
+    "confirmed_shift_count",
+    "config_sha256",
+    "config"
+  ],
+  "properties": {
+    "schema_version": {"const": 4},
+    "detector": {"const": "piece-shift-detector"},
+    "detector_version": {"type": "string"},
+    "input": {"type": "string"},
+    "input_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "source_fps": {"type": "number", "exclusiveMinimum": 0},
+    "source_width": {"type": "integer", "minimum": 1},
+    "source_height": {"type": "integer", "minimum": 1},
+    "requested_interval_complete": {"type": "boolean"},
+    "processed_frames": {"type": "integer", "minimum": 0},
+    "monitoring_frames": {"type": "integer", "minimum": 0},
+    "monitoring_unavailable_frames": {"type": "integer", "minimum": 0},
+    "monitoring_availability": {"type": "number", "minimum": 0, "maximum": 1},
+    "confirmed_shift_count": {"type": "integer", "minimum": 0},
+    "pre_alert_only_count": {"type": "integer", "minimum": 0},
+    "events": {
+      "type": "array",
+      "items": {"$ref": "event-v1.schema.json"}
+    },
+    "config_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "config": {"type": "object"}
+  }
+}

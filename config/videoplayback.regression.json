@@ -1,0 +1,32 @@
+{
+  "schema_version": 3,
+  "cases": [
+    {
+      "name": "purple_rigid_detachment",
+      "start": 0.0,
+      "end": 5.85,
+      "roi_file": "videoplayback.purple.roi.json",
+      "expected_event_count": 1,
+      "expected_confirmed_count": 1,
+      "physical_onset_time": 2.267,
+      "pre_alert_window": [2.24, 2.42],
+      "confirmed_window": [2.30, 2.62]
+    },
+    {
+      "name": "red_spaghetti_fixed_base",
+      "start": 5.9,
+      "end": 10.35,
+      "roi_file": "videoplayback.sovol.roi.json",
+      "expected_event_count": 0,
+      "expected_confirmed_count": 0
+    },
+    {
+      "name": "blue_spaghetti_fixed_base",
+      "start": 10.4,
+      "end": 13.86,
+      "roi_file": "videoplayback.sovol.roi.json",
+      "expected_event_count": 0,
+      "expected_confirmed_count": 0
+    }
+  ]
+}
